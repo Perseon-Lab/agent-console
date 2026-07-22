@@ -150,7 +150,7 @@ The app uses Python standard library HTTP primitives. `requests` is used for out
 Clone the repository and create a local config:
 
 ```bash
-git clone https://github.com/dbalanco/agent-console.git
+git clone https://github.com/Perseon-Lab/agent-console.git
 cd agent-console
 cp .env.example .env
 python3 -m venv .venv
