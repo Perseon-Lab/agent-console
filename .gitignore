@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local Claude/Hermes runtime
+.claude/
+
+# Temporary/local HTTPS proxy material
+*.crt
+*.key
+*.pem
+tmp-os-perseon-ai.*
+tmp_https_proxy.py
+
+# Logs and local state
+*.log
+.DS_Store
