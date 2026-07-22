@@ -39,7 +39,7 @@ Agent Console is **Hermes-first out of the box**, but not meant to be locked to 
   <img alt="Agent Console hero screenshot showing the Nereus cyan agent theme" src="screenshots/agent-console-hero.png" width="100%">
 </p>
 
-Agent Console keeps the same mission-control layout while the selected profile controls the agent name, role, avatar seed and accent color. The gallery below was captured from public-safe demo profiles with empty sessions, empty cron jobs and no private workspace content.
+Agent Console keeps the same mission-control layout while the selected profile controls the agent name, role, avatar seed and accent color. The gallery below shows clean demo profiles with empty sessions, empty cron jobs and no private workspace content.
 
 | Perseon green | Nereus cyan | Aria gold |
 |---|---|---|
@@ -52,8 +52,6 @@ Agent Console keeps the same mission-control layout while the selected profile c
 | Sentinel red |
 |---|
 | <img alt="Agent Console Sentinel reviewer red color variant" src="screenshots/agent-console-sentinel.png"> |
-
-Screenshot safety rules live in [`screenshots/README.md`](screenshots/README.md). Do not publish screenshots with private chats, internal task names, profile secrets, customer data, hostnames, IP addresses, raw logs or paid product screens.
 
 ## Why this exists
 
@@ -111,7 +109,7 @@ agent-console/
 ├── SECURITY.md            # Security and disclosure notes
 ├── CONTRIBUTING.md        # Small contribution guide
 ├── prompts/               # Paste-ready runtime adapter prompts
-├── screenshots/           # Public-safe README screenshots and capture guidance
+├── screenshots/           # README screenshots
 └── docs/                  # Repo surface and release guidance
 ```
 
@@ -240,9 +238,9 @@ Security boundaries in this repo:
 - Config endpoints expose presence and safe metadata only.
 - Sessions, cron jobs and skills are read-only surfaces.
 - Mission execution disables dangerous shell and write tools by default.
-- The free repo must not include private Perseon agents, internal memory, credentials, logs or customer data.
+- This public repo excludes private Perseon agents, internal memory, credentials, logs and customer data.
 
-Before publishing screenshots or deploying publicly, read [`SECURITY.md`](SECURITY.md).
+For disclosure guidance and security boundaries, read [`SECURITY.md`](SECURITY.md).
 
 ## Upgrade path
 
@@ -291,28 +289,6 @@ Intentionally out of scope for this free repo:
 - write controls for cron, files or skills
 - private Perseon operating data
 - broad multi-agent orchestration
-
-## Repository metadata recommendations
-
-Use this GitHub description:
-
-```text
-A lightweight browser mission control for one Hermes agent: chat, sessions, cron jobs, skills, voice and read-only missions.
-```
-
-Use this GitHub homepage:
-
-```text
-https://perseon.ai/
-```
-
-Recommended topics:
-
-```text
-ai-agents, agent-console, mission-control, ai-dashboard, hermes, agentic-systems, python, pwa, developer-tools
-```
-
-Social preview guidance lives in [`docs/repository-surface.md`](docs/repository-surface.md).
 
 ## Contributing
 
