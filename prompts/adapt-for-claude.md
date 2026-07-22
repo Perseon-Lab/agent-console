@@ -15,17 +15,22 @@ Goal:
 Replace Hermes-specific runtime/profile calls with a minimal Claude adapter so the same Agent Console UI can operate against a Claude workflow.
 
 Required steps:
-1. Inspect the repo before editing.
+1. Read the user-facing docs first.
+   - Read `README.md`, `SECURITY.md`, `.env.example`, `docs/README.md`, `docs/tailscale-setup.md`, and `prompts/README.md`.
+   - Treat files in `docs/` as general docs/user guides and files in `prompts/` as copy/paste prompts for specific agent tasks.
+   - If your adapted console will be opened from another device, keep Tailscale/private access as the default and do not expose it publicly without explicit user approval.
+
+2. Inspect the repo before editing.
    - Run `git status --short` and do not overwrite existing user changes.
    - Read the README and the main application entrypoint.
    - Identify Hermes-specific code paths, especially profile resolution, gateway chat calls, session/history reads, cron/skill panels, env loading, and health/config endpoints.
 
-2. Preserve the UI and design.
+3. Preserve the UI and design.
    - Do not change CSS, markup structure, visual hierarchy, colors, spacing, or panel layout except for tiny copy changes required to make runtime labels accurate.
    - Keep the single-agent mission-control concept intact.
    - Keep the existing route names where practical so the frontend needs minimal changes.
 
-3. Add a minimal Claude runtime adapter.
+4. Add a minimal Claude runtime adapter.
    - Prefer a small runtime abstraction such as `RuntimeAdapter`, `HermesAdapter`, and `ClaudeAdapter`, or an equivalent minimal module/function boundary that fits the existing code style.
    - Keep Hermes as the default if the repo currently defaults to Hermes.
    - Add a clear runtime selector via environment variable, for example `AGENT_CONSOLE_RUNTIME=claude`, without breaking existing Hermes configuration.
@@ -34,26 +39,26 @@ Required steps:
      - Claude CLI if the project already relies on local CLI workflows.
    - Never send API keys, raw CLI logs, private prompts, private memory, or full environment files to the browser.
 
-4. Replace Hermes-specific assumptions carefully.
+5. Replace Hermes-specific assumptions carefully.
    - Profile metadata: map Hermes profile fields to safe Claude runtime metadata, such as configured model, runtime status, and adapter availability.
    - Chat: route `/chat` and/or `/chat-stream` through the Claude adapter while preserving the request/response shape expected by the frontend.
    - Sessions/logs: if Claude session history is not safely available, return `available: false` with a useful reason instead of scraping private logs.
    - Cron/jobs/skills: only adapt these if the target Claude workflow has safe equivalents. Otherwise keep the panels read-only and degrade gracefully.
    - Health/config endpoints: report presence/status booleans only. Do not expose credential values.
 
-5. Security and privacy rules.
+6. Security and privacy rules.
    - Do not expose private keys, tokens, `.env` values, local Claude config, raw logs, prompt history, agent memory, customer data, or private filesystem paths beyond safe status metadata.
    - Keep all credential use server-side.
    - Redact or omit anything that looks like a secret (`KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`, auth headers, cookies, bearer strings).
    - Keep read-only defaults for filesystem, sessions, jobs, and automations.
 
-6. Keep the adapter minimal and portable.
+7. Keep the adapter minimal and portable.
    - Avoid broad rewrites.
    - Avoid adding heavy dependencies unless absolutely required.
    - Keep names and comments clear so future adapters can follow the same pattern.
    - Document the exact environment variables needed for Claude in README or a small adapter note.
 
-7. Verify with real commands.
+8. Verify with real commands.
    - Run syntax checks for the language used by the repo, for example `python3 -m py_compile agent_console.py` if this is the Python single-file version.
    - Start the app locally if possible.
    - Hit health/config endpoints with `curl`, for example `/health` and `/agent-config`.

@@ -13,7 +13,8 @@ Agent Console should preserve these defaults:
 - Do not return raw secrets to the browser.
 - Do not commit `.env` files, private profile files, SQLite runtime state, logs, certificates or keys.
 - Keep sessions, cron jobs and skills read-only unless a future change has explicit review.
-- Keep delegated mission execution constrained. Dangerous shell and file-write tools must remain disabled in the default free tier.
+- Keep delegated mission execution opt-in. Mission execution is disabled by default and should only be enabled on a private network after reviewing local CLI and MCP permissions.
+- If missions are enabled, keep dangerous shell, file-write and MCP tools constrained. Do not rely on `bypassPermissions` alone when MCP servers are configured.
 - Do not publish private Perseon agent identities, persona canon, internal memory, private prompts, customer data or host-specific runtime data.
 - Redact screenshots before they reach GitHub, docs, issues or social previews.
 

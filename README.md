@@ -1,8 +1,10 @@
 # Agent Console
 
-<p align="center">
+<h3 align="center">
   <strong>Mission Control For Your AI Agents</strong><br />
-  A clean operating surface for agentic systems.
+</h3>
+<p align="center">
+  A clean operating surface for agentic systems.<br />
 </p>
 
 <p align="center">
@@ -18,32 +20,30 @@
 <p align="center">
   <a href="https://perseon.ai/">Perseon AI</a> ·
   <a href="#quick-start">Quick start</a> ·
+  <a href="#recommended-run-agent-console-behind-tailscale">Tailscale</a> ·
   <a href="#what-you-get">Features</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#configuration">Configuration</a> ·
   <a href="#adapter-prompts">Adapter prompts</a> ·
+  <a href="#for-ai-agents-install-this-for-your-user">For agents</a> ·
   <a href="#security-and-privacy">Security</a> ·
   <a href="#upgrade-path">Upgrade path</a> ·
   <a href="#need-the-full-mission-control-stack">Full stack</a>
 </p>
 
-Agent Console is a free, single-agent console from [Perseon AI](https://perseon.ai/) for builders who are tired of operating useful AI agents from scattered terminals, chat threads, logs and scripts.
-
-It turns one selected agent into something you can actually run: profile status, runtime health, sessions, cron jobs, skills, chat, missions and optional voice controls in one focused browser surface. You keep your runtime. Agent Console gives it a presentable operating layer without making you build a dashboard first.
-
-Agent Console is **Hermes-first out of the box**, but not meant to be locked to Hermes forever. The repo includes paste-ready adapter prompts for Claude, OpenClaw and custom agent runtimes so builders can port the runtime layer while preserving the existing Agent Console design.
-
-## Screenshots
-
 <p align="center">
-  <img alt="Agent Console hero screenshot showing the Nereus cyan agent theme" src="screenshots/agent-console-hero.png" width="100%">
+  <img alt="Agent Console hero screenshot showing the Nereus cyan agent theme" src="screenshots/agent-console-nereus.png" width="100%">
 </p>
 
 Agent Console keeps the same mission-control layout while the selected profile controls the agent name, role, avatar seed and accent color. The gallery below shows clean demo profiles with empty sessions, empty cron jobs and no private workspace content.
 
-| Perseon green | Nereus cyan | Aria gold |
+Agent Console is a free, single-agent console from [Perseon AI](https://perseon.ai/) for builders who are tired of operating useful AI agents from scattered terminals, chat threads, logs and scripts.
+
+<a id="screenshots"></a>
+
+| Perseon green | Nereus cyan | Assistant gold |
 |---|---|---|
-| <img alt="Agent Console Perseon CEO green color variant" src="screenshots/agent-console-ceo.png"> | <img alt="Agent Console Nereus COO cyan color variant" src="screenshots/agent-console-nereus.png"> | <img alt="Agent Console Aria assistant gold color variant" src="screenshots/agent-console-aria.png"> |
+| <img alt="Agent Console Perseon CEO green color variant" src="screenshots/agent-console-ceo.png"> | <img alt="Agent Console Nereus COO cyan color variant" src="screenshots/agent-console-nereus.png"> | <img alt="Agent Console assistant gold color variant" src="screenshots/agent-console-assistant.png"> |
 
 | Forge blue | Astra purple | Quill orange |
 |---|---|---|
@@ -76,7 +76,7 @@ Use it when you want:
 | Single-agent console | One selected Hermes profile at a time |
 | Runtime/status panel | Safe profile metadata, gateway status and voice capability flags |
 | Chat surface | Hermes gateway chat through `/chat` and streaming replies through `/chat-stream` |
-| Mission surface | Read-only delegated mission path with dangerous shell/file-write tools disabled |
+| Mission surface | Optional delegated mission path, disabled by default and hardened against shell/file-write/MCP tools when enabled |
 | Sessions panel | Read-only recent session summaries from the selected profile `state.db` |
 | Cron panel | Read-only profile-local cron jobs from `cron/jobs.json` |
 | Skills panel | Read-only skill inventory scoped to configured safe namespaces |
@@ -108,9 +108,9 @@ agent-console/
 ├── README.md              # GitHub landing surface and setup guide
 ├── SECURITY.md            # Security and disclosure notes
 ├── CONTRIBUTING.md        # Small contribution guide
-├── prompts/               # Paste-ready runtime adapter prompts
-├── screenshots/           # README screenshots
-└── docs/                  # Repo surface and release guidance
+├── docs/                  # General docs and user guides
+├── prompts/               # Copy/paste prompts users and agents can run
+└── screenshots/           # README screenshots
 ```
 
 Runtime shape:
@@ -174,6 +174,39 @@ Health check:
 curl -s http://127.0.0.1:4200/health
 ```
 
+## Recommended: run Agent Console behind Tailscale
+
+Agent Console is a private dashboard for your agent runtime. It can show runtime status, sessions, cron jobs, skills and chat controls. Do **not** put it straight on the public internet by default.
+
+The beginner-friendly setup is:
+
+1. Install [Tailscale](https://tailscale.com/) on the machine running Agent Console.
+2. Install Tailscale on the laptop, desktop or phone that will open the dashboard.
+3. Log into the same Tailscale account on both devices.
+4. Start Agent Console on the server.
+5. Open the dashboard using the server's Tailscale IP or MagicDNS name.
+
+Why this matters: Tailscale gives you a private network without making you set up public firewall rules, reverse proxies or HTTPS certificates on day one.
+
+Read the full guide: [`docs/tailscale-setup.md`](docs/tailscale-setup.md). More user guides live in [`docs/`](docs/).
+
+Private access example:
+
+```bash
+# On the server
+AGENT_CONSOLE_HOST=0.0.0.0 AGENT_CONSOLE_PORT=4200 python3 agent_console.py
+
+tailscale ip -4
+```
+
+Then open this from another device on your Tailscale network:
+
+```text
+http://<tailscale-ip>:4200
+```
+
+Keep it private unless you have added your own authentication, HTTPS and network controls.
+
 If you are running inside Hermes and need the gateway key loaded from your Hermes environment, run through the Hermes env loader instead:
 
 ```bash
@@ -194,6 +227,8 @@ Common settings:
 | `AGENT_CONSOLE_PORT` | Bind port | `4200` |
 | `AGENT_CONSOLE_PROFILE_URL` | Default profile slug, path or URL | selected local profile slug |
 | `AGENT_CONSOLE_PROFILES_ROOT` | Local Hermes profiles directory | your local Hermes profiles path |
+| `AGENT_CONSOLE_PROFILE_DIR` | Optional single-profile Hermes directory, for stock `~/.hermes` installs | unset |
+| `AGENT_CONSOLE_MISSIONS_ENABLED` | Enables delegated `/mission` execution | `false` |
 | `AGENT_CONSOLE_HERMES_API_URL` | Hermes chat completions endpoint | resolved from selected profile |
 | `AGENT_CONSOLE_HERMES_API_KEY` | Optional gateway key override | unset |
 | `AGENT_CONSOLE_HERMES_MODEL` | Optional model/profile override | selected profile slug |
@@ -214,6 +249,32 @@ Paste one of these prompts into your coding agent when you want to port the runt
 - [`prompts/adapt-for-custom-agent-runtime.md`](prompts/adapt-for-custom-agent-runtime.md), adapt Agent Console to another local or hosted agent runtime.
 
 The adapter prompts intentionally instruct the coding agent to preserve the existing UI design and page structure, replace only the Hermes-specific runtime/profile calls, avoid exposing private keys/logs/memory and verify the result with real commands.
+
+## For AI agents: install this for your user
+
+If your user asked you to install Agent Console, follow the numbered prompt files in [`/prompts`](prompts/) in order. This folder contains actual prompts users and agents can run for specific tasks. General docs and user guides live in [`/docs`](docs/).
+
+Default rule: **use Tailscale/private access first**. Do not expose Agent Console publicly unless the user explicitly asks for a public deployment and approves the extra security work.
+
+Recommended install prompts:
+
+Start with [`prompts/README.md`](prompts/README.md) if you want the full prompt index.
+
+1. [`prompts/01-understand-agent-console.md`](prompts/01-understand-agent-console.md) — understand the repo, runtime and target machine before changing anything.
+2. [`prompts/02-install-tailscale.md`](prompts/02-install-tailscale.md) — install or verify Tailscale/private access.
+3. [`prompts/03-clone-and-configure.md`](prompts/03-clone-and-configure.md) — clone the repo, create `.env` and install the minimal Python dependency.
+4. [`prompts/04-run-local-dashboard.md`](prompts/04-run-local-dashboard.md) — run locally and verify `/health` and `/agent-config`.
+5. [`prompts/05-verify-private-access.md`](prompts/05-verify-private-access.md) — open the dashboard over Tailscale and report the private URL.
+6. [`prompts/06-harden-and-handoff.md`](prompts/06-harden-and-handoff.md) — confirm the setup, document start/stop commands and list remaining work.
+
+Agent checklist:
+
+- Read `README.md`, `SECURITY.md`, `.env.example` and [`docs/tailscale-setup.md`](docs/tailscale-setup.md) first.
+- Ask for the target machine and runtime if they are unclear.
+- Keep secrets out of chat and git.
+- Verify with real commands before reporting success.
+- Report the exact dashboard URL back to the user.
+- Leave public deployment for a separate, explicit approval step.
 
 ## Runtime endpoints
 
@@ -237,7 +298,7 @@ Security boundaries in this repo:
 - Secret values are not returned to the browser.
 - Config endpoints expose presence and safe metadata only.
 - Sessions, cron jobs and skills are read-only surfaces.
-- Mission execution disables dangerous shell and write tools by default.
+- Mission execution is disabled by default. If you enable it with `AGENT_CONSOLE_MISSIONS_ENABLED=true`, the app also disables dangerous shell/file-write tools and blocks MCP tool access in the delegated CLI call.
 - This public repo excludes private Perseon agents, internal memory, credentials, logs and customer data.
 
 For disclosure guidance and security boundaries, read [`SECURITY.md`](SECURITY.md).
@@ -281,6 +342,7 @@ Good free-tier improvements:
 - better health checks
 - more read-only status panels
 - clearer docs for adapting to your own agent runtime
+- clearer novice-friendly install prompts for user-directed coding agents
 
 Intentionally out of scope for this free repo:
 

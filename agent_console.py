@@ -173,7 +173,17 @@ PROFILES_ROOT = Path(
     os.environ.get("AGENT_CONSOLE_PROFILES_ROOT")
     or str(Path.home() / ".hermes/profiles")
 ).expanduser().resolve()
-DEFAULT_PROFILE_URL = os.environ.get("AGENT_CONSOLE_PROFILE_URL") or os.environ.get("NEREUS_PROFILE_URL") or "coo"
+SINGLE_PROFILE_DIR = (
+    Path(os.environ["AGENT_CONSOLE_PROFILE_DIR"]).expanduser().resolve()
+    if os.environ.get("AGENT_CONSOLE_PROFILE_DIR")
+    else None
+)
+DEFAULT_PROFILE_URL = (
+    os.environ.get("AGENT_CONSOLE_PROFILE_URL")
+    or os.environ.get("NEREUS_PROFILE_URL")
+    or (str(SINGLE_PROFILE_DIR) if SINGLE_PROFILE_DIR else "coo")
+)
+MISSIONS_ENABLED = os.environ.get("AGENT_CONSOLE_MISSIONS_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
 AGENT_METADATA = {
     "ceo": {"name": "Perseon", "role": "CEO", "initials": "PE", "color": "#007a62"},
     "coo": {"name": "COO Agent", "role": "Operations Agent", "initials": "CO", "color": "#78e2ff"},
@@ -289,37 +299,49 @@ def update_agent_env_metadata(profile_url: str, agent_name: str, agent_colour_ha
     return agent_config(str(env_path.parent))
 
 
-def profile_slug_from_url(profile_url: str) -> str:
-    raw = (profile_url or DEFAULT_PROFILE_URL).strip()
-    if not raw:
-        raw = DEFAULT_PROFILE_URL
+def _profile_candidate(profile_url: str) -> str:
+    raw = (profile_url or DEFAULT_PROFILE_URL).strip() or DEFAULT_PROFILE_URL
     parsed = urllib.parse.urlparse(raw)
     candidate = parsed.path if parsed.scheme in {"file", "http", "https"} else raw
     candidate = urllib.parse.unquote(candidate).strip().rstrip("/")
-    if not candidate or candidate == ".":
-        candidate = DEFAULT_PROFILE_URL
+    return candidate or DEFAULT_PROFILE_URL
+
+
+def _explicit_profile_env_path(candidate: str) -> Path | None:
+    if not candidate:
+        return None
+    expanded = Path(candidate).expanduser()
+    looks_like_path = expanded.is_absolute() or candidate.startswith((".", "~")) or "/" in candidate or "\\" in candidate
+    if not looks_like_path:
+        return None
+    path = expanded.resolve(strict=False)
+    return path if path.name == ".env" else path / ".env"
+
+
+def profile_slug_from_url(profile_url: str) -> str:
+    candidate = _profile_candidate(profile_url)
+    explicit = _explicit_profile_env_path(candidate)
+    if explicit is not None:
+        return explicit.parent.name
     parts = [part for part in candidate.split("/") if part]
     if ".env" in parts:
         env_index = parts.index(".env")
         if env_index > 0:
             return parts[env_index - 1]
-    if parts and parts[-1] == ".env" and len(parts) >= 2:
-        return parts[-2]
     if "profiles" in parts:
         index = parts.index("profiles")
         if len(parts) > index + 1:
             return parts[index + 1]
-    if parts:
-        tail = parts[-1]
-        if tail == ".env" and len(parts) >= 2:
-            return parts[-2]
-        return tail
-    return "coo"
+    return parts[-1] if parts else profile_slug_from_url(DEFAULT_PROFILE_URL)
 
 
 def profile_env_path(profile_url: str) -> Path:
-    slug = profile_slug_from_url(profile_url)
-    path = (PROFILES_ROOT / slug / ".env").resolve()
+    candidate = _profile_candidate(profile_url)
+    explicit = _explicit_profile_env_path(candidate)
+    if explicit is not None:
+        return explicit.resolve(strict=False)
+    slug = profile_slug_from_url(candidate)
+    path = (PROFILES_ROOT / slug / ".env").resolve(strict=False)
     try:
         path.relative_to(PROFILES_ROOT)
     except ValueError as exc:
@@ -361,6 +383,7 @@ def agent_config(profile_url: str = "") -> dict[str, Any]:
         "sessionId": session_id,
         "sessionKey": session_key,
         "apiServerKeyConfigured": bool(env.get("API_SERVER_KEY") or os.environ.get("AGENT_CONSOLE_HERMES_API_KEY") or os.environ.get("API_SERVER_KEY")),
+        "missionsEnabled": MISSIONS_ENABLED,
         "env": safe_env,
         "availableProfiles": available_profiles(),
     }
@@ -368,11 +391,21 @@ def agent_config(profile_url: str = "") -> dict[str, Any]:
 
 def available_profiles() -> list[dict[str, str]]:
     profiles: list[dict[str, str]] = []
+    seen: set[str] = set()
+    if SINGLE_PROFILE_DIR is not None:
+        env_path = (SINGLE_PROFILE_DIR / ".env").resolve(strict=False)
+        slug = SINGLE_PROFILE_DIR.name
+        meta = metadata_for_profile(slug, read_dotenv(env_path))
+        profiles.append({"slug": slug, "url": str(SINGLE_PROFILE_DIR), **meta})
+        seen.add(str(SINGLE_PROFILE_DIR))
     try:
         dirs = sorted(path for path in PROFILES_ROOT.iterdir() if path.is_dir())
     except OSError:
         dirs = []
     for path in dirs:
+        resolved = str(path.resolve(strict=False))
+        if resolved in seen:
+            continue
         slug = path.name
         meta = metadata_for_profile(slug, read_dotenv(path / ".env"))
         profiles.append({"slug": slug, "url": str(path), **meta})
@@ -1545,7 +1578,7 @@ HTML = r"""<!doctype html>
                   <em>Hermes Agent</em>
                   <span class="agent-sidebar-status"><i></i>Recently active</span>
                   <small>Idle · last: on the<br>agent console...</small>
-                  <span class="agent-sidebar-foot"><b>16</b> workspace files · gpt-5.5 · openai-codex</span>
+                  <span id="agentSidebarFoot" class="agent-sidebar-foot"><b>0</b> workspace files · model loading</span>
                   <div class="voice-action-grid agent-card-actions" aria-label="Speech controls">
                     <button id="audioBtn" type="button" aria-pressed="false">
                       <svg class="speaker-icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M4 9.5v5h3.4l4.4 3.6c.7.57 1.72.08 1.72-.82V6.72c0-.9-1.02-1.39-1.72-.82L7.4 9.5H4Zm13.2-2.45a1 1 0 0 0-1.4 1.43 5 5 0 0 1 0 7.04 1 1 0 1 0 1.4 1.43 7 7 0 0 0 0-9.9Zm2.62-2.62a1 1 0 0 0-1.41 1.41 8.72 8.72 0 0 1 0 12.32 1 1 0 1 0 1.41 1.41 10.72 10.72 0 0 0 0-15.14Z"/></svg>
@@ -1940,6 +1973,7 @@ HTML = r"""<!doctype html>
     const workspaceCopyPreviewPath = document.getElementById('workspaceCopyPreviewPath');
     const workspaceExpandPreview = document.getElementById('workspaceExpandPreview');
     const workspacePreviewModal = document.getElementById('workspacePreviewModal');
+    const agentSidebarFoot = document.getElementById('agentSidebarFoot');
     const workspaceModalTitle = document.getElementById('workspaceModalTitle');
     const workspaceModalMeta = document.getElementById('workspaceModalMeta');
     const workspaceModalBody = document.getElementById('workspaceModalBody');
@@ -1959,8 +1993,9 @@ HTML = r"""<!doctype html>
     const detailModalClose = document.getElementById('detailModalClose');
     const detailBody = document.getElementById('detailBody');
 
+    const SERVER_DEFAULT_PROFILE_URL = __DEFAULT_PROFILE_URL__;
     const initialProfileParam = new URLSearchParams(window.location.search).get('profileUrl');
-    let currentProfileUrl = initialProfileParam || localStorage.getItem('agentConsole.profileUrl') || 'coo';
+    let currentProfileUrl = initialProfileParam || localStorage.getItem('agentConsole.profileUrl') || SERVER_DEFAULT_PROFILE_URL;
     let currentAgentConfig = null;
     let savedVoiceKey = '';
     let voiceMode = 'local';
@@ -2145,6 +2180,14 @@ HTML = r"""<!doctype html>
     let workspaceFileData = null;
     let workspaceViewMode = 'raw';
     let workspaceImageSrc = '';
+    let workspaceShownCount = 0;
+
+    function updateAgentSidebarFoot() {
+      if (!agentSidebarFoot) return;
+      const model = currentAgentConfig?.model || 'model pending';
+      const port = currentAgentConfig?.apiPort ? `port ${currentAgentConfig.apiPort}` : 'gateway pending';
+      agentSidebarFoot.innerHTML = `<b>${escapeHtml(workspaceShownCount)}</b> workspace files · ${escapeHtml(model)} · ${escapeHtml(port)}`;
+    }
 
     function workspacePathLabel(path) {
       const root = String(workspaceRoot || '').replace(/\/+$/, '');
@@ -2250,6 +2293,8 @@ HTML = r"""<!doctype html>
       workspaceParent = data.parent || '';
       workspaceQuery = query || '';
       const totals = data.totals || {};
+      workspaceShownCount = Number(totals.shown || 0);
+      updateAgentSidebarFoot();
       workspaceSubtitle.textContent = `${data.profileSlug || 'agent'} · ${data.available ? 'workspace folder' : 'workspace missing'}`;
       workspaceBadge.textContent = data.available ? `${totals.shown || 0} shown` : 'missing';
       workspaceBadge.dataset.count = workspaceBadge.textContent;
@@ -2972,8 +3017,9 @@ HTML = r"""<!doctype html>
       document.querySelector('.hero p').textContent = `A lightweight, single-page console for one Hermes agent. Current agent: ${agentName}, ${role}.`;
       document.querySelector('.panel-title h2').textContent = agentName;
       document.querySelector('.panel-title p').textContent = `${role} · voice runtime`;
-      drawInvader(avatarCtx, config.profileSlug || agentName, color, avatarCanvas.width / 2, avatarCanvas.height / 2, Math.min(avatarCanvas.width, avatarCanvas.height) * 0.82, '#EAFBFF');
-      drawInvader(cornerAvatarCtx, config.profileSlug || agentName, color, cornerAvatarCanvas.width / 2 - 2, cornerAvatarCanvas.height / 2 - 1, Math.min(cornerAvatarCanvas.width, cornerAvatarCanvas.height) * 0.82, '#EAFBFF');
+      const avatarSeed = envAgentName || agentName || config.profileSlug || 'Agent';
+      drawInvader(avatarCtx, avatarSeed, color, avatarCanvas.width / 2, avatarCanvas.height / 2, Math.min(avatarCanvas.width, avatarCanvas.height) * 0.82, '#EAFBFF');
+      drawInvader(cornerAvatarCtx, avatarSeed, color, cornerAvatarCanvas.width / 2 - 2, cornerAvatarCanvas.height / 2 - 1, Math.min(cornerAvatarCanvas.width, cornerAvatarCanvas.height) * 0.82, '#EAFBFF');
       avatarCanvas.setAttribute('aria-label', `${agentName} pixel avatar`);
       cornerAvatarCanvas.setAttribute('aria-label', `${agentName} pixel avatar icon`);
       promptBox.placeholder = `Give ${agentName} a message or a mission brief. Press Enter to chat. Shift+Enter for a new line.`;
@@ -2996,6 +3042,10 @@ HTML = r"""<!doctype html>
         return `<div class="${cls}"><span>${escapeHtml(key)}</span>${escapeHtml(displayValue)}</div>`;
       }).join('');
       if (profileSelect.options.length) profileSelect.value = currentProfileUrl;
+      missionBtn.disabled = !config.missionsEnabled;
+      missionBtn.title = config.missionsEnabled ? 'Send a delegated mission' : 'Missions are disabled by default. Set AGENT_CONSOLE_MISSIONS_ENABLED=true server-side to enable them.';
+      if (!config.missionsEnabled) missionBtn.textContent = 'MISSIONS DISABLED';
+      updateAgentSidebarFoot();
     }
 
     function populateProfileSelect(profiles = []) {
@@ -3062,12 +3112,12 @@ HTML = r"""<!doctype html>
       }
     });
     settingsReload.addEventListener('click', async () => {
-      try { await loadAgentConfig(profileUrlInput.value.trim() || 'coo', false); }
+      try { await loadAgentConfig(profileUrlInput.value.trim() || SERVER_DEFAULT_PROFILE_URL, false); }
       catch (err) { setAgentPresenceStatus(false); settingsStatus.textContent = `Profile load failed: ${err.message}`; }
     });
     settingsSave.addEventListener('click', async () => {
       try {
-        const profileUrl = profileUrlInput.value.trim() || 'coo';
+        const profileUrl = profileUrlInput.value.trim() || SERVER_DEFAULT_PROFILE_URL;
         syncSettingsColorInputs('text');
         settingsStatus.textContent = 'Saving agent theme metadata...';
         await saveAgentThemeMetadata(profileUrl);
@@ -4670,6 +4720,10 @@ def run_mission(mission_id: str, brief: str, personality: int) -> None:
         "Write",
         "Edit",
         "NotebookEdit",
+        "mcp__*",
+        "--strict-mcp-config",
+        "--mcp-config",
+        "{}",
     ]
     started = time.time()
     try:
@@ -4730,7 +4784,8 @@ class AgentConsoleHandler(BaseHTTPRequestHandler):
 
     def _route_get(self) -> None:
         if self.path == "/" or self.path.startswith("/?"):
-            raw = HTML.encode("utf-8")
+            html = HTML.replace("__DEFAULT_PROFILE_URL__", json.dumps(DEFAULT_PROFILE_URL))
+            raw = html.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
@@ -4949,6 +5004,9 @@ class AgentConsoleHandler(BaseHTTPRequestHandler):
                 return
 
             if self.path == "/mission":
+                if not MISSIONS_ENABLED:
+                    json_response(self, {"error": "Missions are disabled by default. Set AGENT_CONSOLE_MISSIONS_ENABLED=true to enable delegated missions."}, 403)
+                    return
                 payload = read_json(self)
                 brief = str(payload.get("brief", "")).strip()
                 personality = int(payload.get("personality", 0))
