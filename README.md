@@ -1,4 +1,4 @@
-# Agent Console
+<h1 align="center">Agent Console 🤖</h1>
 
 <h3 align="center">
   <strong>Mission Control For Your AI Agents</strong><br />
