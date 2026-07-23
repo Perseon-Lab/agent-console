@@ -12,8 +12,7 @@ This folder contains public-safe Agent Console screenshots used by the GitHub RE
 - `agent-console-researcher.webp` - researcher purple role variant.
 - `agent-console-copywriter.webp` - copywriter orange role variant.
 - `agent-console-reviewer.webp` - reviewer red role variant.
-- `perseon-console-with-agent-console.webp` - public-safe Perseon Console dashboard screenshot for the upgrade path CTA.
-- `perseon-console-dashboard-sidebar.webp` - alternate public-safe Perseon Console dashboard screenshot.
+- `perseon-console-dashboard-sidebar.webp` - public-safe Perseon Console dashboard screenshot for the upgrade path CTA.
 
 ## Capture source
 

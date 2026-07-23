@@ -334,7 +334,7 @@ Agent Console is the free single-agent tier. It should feel useful on its own, n
 When your work grows beyond one agent, Perseon Console is the next step: a full command center for teams, consultants and agencies that need multi-agent visibility, plugin-ready workflows, operational dashboards and a cleaner path from prototype to client-ready system.
 
 <p align="center">
-  <img alt="Perseon Console full-stack dashboard with Agent Console screenshot" src="screenshots/perseon-console-with-agent-console.webp" width="100%">
+  <img alt="Perseon Console full-stack dashboard with role-based agent sidebar" src="screenshots/perseon-console-dashboard-sidebar.webp" width="100%">
 </p>
 
 Upgrade when you need a full mission control stack:
