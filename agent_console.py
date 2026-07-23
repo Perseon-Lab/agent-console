@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import math
 import mimetypes
@@ -23,6 +25,11 @@ import zlib
 from pathlib import Path
 
 import requests
+try:
+    from cryptography.fernet import Fernet, InvalidToken
+except Exception:  # pragma: no cover - runtime dependency guard for the prototype
+    Fernet = None  # type: ignore[assignment]
+    InvalidToken = Exception  # type: ignore[misc,assignment]
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from html import escape
 from typing import Any
@@ -184,6 +191,7 @@ DEFAULT_PROFILE_URL = (
     or (str(SINGLE_PROFILE_DIR) if SINGLE_PROFILE_DIR else "coo")
 )
 MISSIONS_ENABLED = os.environ.get("AGENT_CONSOLE_MISSIONS_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
+TRUTHY_VALUES = {"1", "true", "yes", "on"}
 AGENT_METADATA = {
     "ceo": {"name": "Perseon", "role": "CEO", "initials": "PE", "color": "#007a62"},
     "coo": {"name": "COO Agent", "role": "Operations Agent", "initials": "CO", "color": "#78e2ff"},
@@ -198,7 +206,9 @@ SAFE_ENV_KEYS = (
     "API_SERVER_PORT",
     "AGENT_NAME",
     "AGENT_COLOUR_HASH",
+    "AGENT_CONSOLE_MISSIONS_ENABLED",
     "ELEVENLABS_API_KEY",
+    "ELEVENLABS_API_KEY_ENC",
     "ELEVENLABS_VOICE_ID",
     "VOICE_TOOLS_OPENAI_KEY",
 )
@@ -226,6 +236,13 @@ def metadata_for_profile(slug: str, env: dict[str, str] | None = None) -> dict[s
     if env_colour:
         meta["color"] = env_colour
     return meta
+
+
+def missions_enabled_for_env(env: dict[str, str]) -> bool:
+    raw = env.get("AGENT_CONSOLE_MISSIONS_ENABLED")
+    if raw is None:
+        return MISSIONS_ENABLED
+    return str(raw).strip().lower() in TRUTHY_VALUES
 
 
 def read_dotenv(path: Path) -> dict[str, str]:
@@ -284,6 +301,86 @@ def write_dotenv_updates(path: Path, updates: dict[str, str]) -> None:
     os.replace(tmp_path, path)
 
 
+def write_dotenv_updates_remove(path: Path, updates: dict[str, str], remove_keys: set[str] | None = None) -> None:
+    """Update profile .env keys and remove explicitly deprecated secret keys."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    remove_keys = remove_keys or set()
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        lines = []
+    remaining = dict(updates)
+    output: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in line:
+            output.append(line)
+            continue
+        name = line.split("=", 1)[0].strip()
+        if name in remove_keys:
+            continue
+        if name in updates:
+            if name in remaining:
+                output.append(f"{name}={format_dotenv_value(name, updates[name])}")
+                remaining.pop(name, None)
+            continue
+        output.append(line)
+    for key, value in remaining.items():
+        output.append(f"{key}={format_dotenv_value(key, value)}")
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text("\n".join(output).rstrip() + "\n", encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def _settings_encryption_master() -> str:
+    """Resolve the server-side secret used to encrypt Agent Console settings."""
+    for key in (
+        "AGENT_CONSOLE_SETTINGS_KEY",
+        "AGENT_CONSOLE_SECRET_KEY",
+        "AGENT_CONSOLE_HERMES_API_KEY",
+        "API_SERVER_KEY",
+    ):
+        value = os.environ.get(key, "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _settings_fernet() -> Any:
+    if Fernet is None:
+        raise RuntimeError("cryptography is required to encrypt ElevenLabs settings.")
+    master = _settings_encryption_master()
+    if not master:
+        raise RuntimeError("AGENT_CONSOLE_SETTINGS_KEY or API_SERVER_KEY is required before saving encrypted settings.")
+    key = base64.urlsafe_b64encode(hashlib.sha256(master.encode("utf-8")).digest())
+    return Fernet(key)
+
+
+def encrypt_setting_secret(value: str) -> str:
+    clean = str(value or "").strip()
+    if not clean:
+        return ""
+    token = _settings_fernet().encrypt(clean.encode("utf-8")).decode("ascii")
+    return f"fernet:v1:{token}"
+
+
+def decrypt_setting_secret(value: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if not raw.startswith("fernet:v1:"):
+        return raw
+    token = raw.split(":", 2)[2]
+    try:
+        return _settings_fernet().decrypt(token.encode("ascii")).decode("utf-8")
+    except InvalidToken as exc:
+        raise RuntimeError("Encrypted ElevenLabs API key could not be decrypted with the current server key.") from exc
+
+
+def encrypted_key_name(key: str) -> str:
+    return f"{key}_ENC"
+
+
 def update_agent_env_metadata(profile_url: str, agent_name: str, agent_colour_hash: str) -> dict[str, Any]:
     env_path = profile_env_path(profile_url)
     clean_name = re.sub(r"\s+", " ", str(agent_name or "")).strip()
@@ -297,6 +394,43 @@ def update_agent_env_metadata(profile_url: str, agent_name: str, agent_colour_ha
         "AGENT_COLOUR_HASH": clean_colour.lstrip("#"),
     })
     return agent_config(str(env_path.parent))
+
+
+def update_missions_settings(profile_url: str, enabled: bool) -> dict[str, Any]:
+    env_path = profile_env_path(profile_url)
+    write_dotenv_updates(env_path, {
+        "AGENT_CONSOLE_MISSIONS_ENABLED": "true" if bool(enabled) else "false",
+    })
+    return agent_config(str(env_path.parent))
+
+
+def update_elevenlabs_settings(profile_url: str, api_key: str, voice_id: str) -> dict[str, Any]:
+    """Save selected-profile ElevenLabs settings without exposing raw secrets back to the browser."""
+    env_path = profile_env_path(profile_url)
+    clean_api_key = str(api_key or "").strip()
+    clean_voice_id = str(voice_id or "").strip()
+    updates: dict[str, str] = {}
+    remove_keys: set[str] = set()
+    if clean_api_key:
+        if len(clean_api_key) < 20:
+            raise ValueError("ElevenLabs API key looks too short.")
+        updates["ELEVENLABS_API_KEY_ENC"] = encrypt_setting_secret(clean_api_key)
+        remove_keys.add("ELEVENLABS_API_KEY")
+    else:
+        env = read_dotenv(env_path)
+        legacy_key = env.get("ELEVENLABS_API_KEY", "").strip()
+        encrypted_key = env.get("ELEVENLABS_API_KEY_ENC", "").strip()
+        if legacy_key and not encrypted_key:
+            updates["ELEVENLABS_API_KEY_ENC"] = encrypt_setting_secret(legacy_key)
+            remove_keys.add("ELEVENLABS_API_KEY")
+    if clean_voice_id:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,120}", clean_voice_id):
+            raise ValueError("ElevenLabs voice ID must contain only letters, numbers, hyphens or underscores.")
+        updates["ELEVENLABS_VOICE_ID"] = clean_voice_id
+    if not updates:
+        return voice_config_payload(str(env_path.parent))
+    write_dotenv_updates_remove(env_path, updates, remove_keys)
+    return voice_config_payload(str(env_path.parent))
 
 
 def _profile_candidate(profile_url: str) -> str:
@@ -371,6 +505,22 @@ def agent_config(profile_url: str = "") -> dict[str, Any]:
             "value": "configured" if any(hint in key for hint in SECRET_KEY_HINTS) and value else value,
             "secret": any(hint in key for hint in SECRET_KEY_HINTS),
         }
+    try:
+        elevenlabs_api_key, api_key_source = elevenlabs_env_value(str(env_path.parent), "ELEVENLABS_API_KEY")
+    except Exception:
+        elevenlabs_api_key, api_key_source = "", "missing"
+    safe_env["ELEVENLABS_API_KEY"] = {
+        "present": bool(elevenlabs_api_key),
+        "value": "configured" if elevenlabs_api_key else "",
+        "secret": True,
+        "source": safe_config_source(api_key_source),
+        "encrypted": api_key_source.endswith("ELEVENLABS_API_KEY_ENC"),
+    }
+    safe_env["ELEVENLABS_API_KEY_ENC"] = {
+        "present": any(env.get(name, "") for name in ("ELEVENLABS_API_KEY_ENC", f"{slug.upper().replace('-', '_')}_ELEVENLABS_API_KEY_ENC", "NEREUS_ELEVENLABS_API_KEY_ENC")),
+        "value": "configured" if any(env.get(name, "") for name in ("ELEVENLABS_API_KEY_ENC", f"{slug.upper().replace('-', '_')}_ELEVENLABS_API_KEY_ENC", "NEREUS_ELEVENLABS_API_KEY_ENC")) else "",
+        "secret": True,
+    }
     return {
         "profileUrl": str(env_path.parent),
         "profileSlug": slug,
@@ -383,7 +533,7 @@ def agent_config(profile_url: str = "") -> dict[str, Any]:
         "sessionId": session_id,
         "sessionKey": session_key,
         "apiServerKeyConfigured": bool(env.get("API_SERVER_KEY") or os.environ.get("AGENT_CONSOLE_HERMES_API_KEY") or os.environ.get("API_SERVER_KEY")),
-        "missionsEnabled": MISSIONS_ENABLED,
+        "missionsEnabled": missions_enabled_for_env(env),
         "env": safe_env,
         "availableProfiles": available_profiles(),
     }
@@ -1324,6 +1474,7 @@ def safe_config_source(source: str) -> str:
         "AGENT_CONSOLE_HERMES_API_KEY",
         "OPENAI_API_KEY",
         "ELEVENLABS_API_KEY",
+        "ELEVENLABS_API_KEY_ENC",
         "ELEVENLABS_VOICE_ID",
         "VOICE_TOOLS_OPENAI_KEY",
         "API_SERVER_KEY",
@@ -1473,22 +1624,23 @@ HTML = r"""<!doctype html>
     ::-webkit-scrollbar-thumb:hover{background:#2a2a32;background-clip:padding-box;border:2px solid transparent}
     ::-webkit-scrollbar-track{background:transparent}
 
-    .app-shell{position:relative;z-index:1;display:block;min-height:100vh;min-height:100dvh;background:transparent}.agent-topbar{position:sticky;top:0;z-index:80;height:42px;display:flex;align-items:stretch;background:rgba(13,14,18,.97);backdrop-filter:blur(20px);border-bottom:1px solid rgba(255,255,255,.06);box-shadow:0 12px 34px rgba(0,0,0,.22)}.agent-topbar-brand{display:flex;align-items:center;gap:8px;flex:0 0 auto;padding:0 16px;border-right:1px solid rgba(255,255,255,.05);color:var(--text-muted);font-family:var(--mono);font-size:11px;font-weight:850;letter-spacing:.12em;text-transform:uppercase;white-space:nowrap}.agent-topbar-brand-dot{width:8px;height:8px;border-radius:999px;background:var(--accent);box-shadow:0 0 14px var(--agent-glow)}.agent-topbar-scroll{display:flex;align-items:stretch;flex:1 1 auto;min-width:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;-webkit-overflow-scrolling:touch;padding:0 4px}.agent-topbar-link{position:relative;display:flex;align-items:center;gap:7px;flex:0 0 auto;padding:0 14px;color:var(--text-muted);font-size:12px;font-weight:650;text-decoration:none;white-space:nowrap;letter-spacing:-.01em;border-bottom:1px solid transparent;transition:color .15s,background .15s,border-color .15s}.agent-topbar-link::before{content:"";width:7px;height:7px;border-radius:999px;background:var(--text-muted);opacity:.45;transition:background .15s,opacity .15s,box-shadow .15s}.agent-topbar-link:hover,.agent-topbar-link:focus-visible{color:#fff;background:rgba(255,255,255,.035);border-bottom-color:var(--accent);outline:none}.agent-topbar-link:hover::before,.agent-topbar-link:focus-visible::before{background:var(--accent);opacity:.9;box-shadow:0 0 12px var(--agent-glow)}.agent-topbar-meta{display:flex;align-items:center;flex:0 0 auto;padding:0 14px;border-left:1px solid rgba(255,255,255,.05);color:var(--text-faint);font-family:var(--mono);font-size:10.5px;letter-spacing:.06em;white-space:nowrap}.anchor-target{scroll-margin-top:58px}
+    .app-shell{position:relative;z-index:1;display:block;min-height:100vh;min-height:100dvh;background:transparent}.agent-topbar{position:sticky;top:0;z-index:80;height:42px;display:flex;align-items:stretch;background:rgba(13,14,18,.97);backdrop-filter:blur(20px);border-bottom:1px solid rgba(255,255,255,.06);box-shadow:0 12px 34px rgba(0,0,0,.22)}.agent-topbar-brand{display:flex;align-items:center;gap:8px;flex:0 0 auto;padding:0 16px;border-right:1px solid rgba(255,255,255,.05);color:var(--text-muted);font-family:var(--mono);font-size:11px;font-weight:850;letter-spacing:.12em;text-transform:uppercase;white-space:nowrap}.agent-topbar-brand-dot{width:8px;height:8px;border-radius:999px;background:var(--accent);box-shadow:0 0 14px var(--agent-glow)}.agent-topbar-scroll{display:flex;align-items:stretch;flex:1 1 auto;min-width:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;-webkit-overflow-scrolling:touch;padding:0 4px}.agent-topbar-link{position:relative;display:flex;align-items:center;flex:0 0 auto;padding:0 14px;color:var(--text-muted);font-size:12px;font-weight:650;text-decoration:none;white-space:nowrap;letter-spacing:-.01em;border-bottom:3px solid transparent;transition:color .15s,background .15s,border-color .15s}.agent-topbar-link:hover,.agent-topbar-link:focus-visible,.agent-topbar-link.active{color:#fff;background:rgba(255,255,255,.035);border-bottom-color:var(--accent);outline:none}.agent-topbar-meta{display:flex;align-items:center;flex:0 0 auto;padding:0 14px;border-left:1px solid rgba(255,255,255,.05);color:var(--accent);font-family:var(--mono);font-size:10.5px;font-weight:850;letter-spacing:.06em;white-space:nowrap;text-shadow:0 0 12px var(--agent-glow)}.anchor-target{scroll-margin-top:58px}
     .agent-sidebar-card{--agent-color:var(--accent);position:relative;min-height:286px;overflow:hidden;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;border:1px solid var(--agent-border);border-radius:28px;background:radial-gradient(circle at 50% 0%,color-mix(in srgb,var(--agent-color) 18%,transparent),transparent 34%),linear-gradient(145deg,rgba(255,255,255,.045),rgba(255,255,255,.012));color:var(--text-main);box-shadow:inset 0 1px 0 rgba(255,255,255,.05),0 0 18px var(--agent-glow),0 24px 70px rgba(0,0,0,.26);box-sizing:border-box;padding:36px 22px 28px}
     .agent-sidebar-glow{position:absolute;inset:20px;border-radius:24px;background:radial-gradient(circle at center,color-mix(in srgb,var(--agent-color) 16%,transparent),transparent 58%);filter:blur(12px);opacity:.12;pointer-events:none}.agent-sidebar-avatar{position:relative;z-index:1;width:90px;height:90px;display:grid;place-items:center;margin-bottom:8px}.agent-sidebar-avatar canvas{display:block;width:90px;height:90px;image-rendering:pixelated}.agent-sidebar-card strong{position:relative;z-index:1;font-size:22px;letter-spacing:-.04em}.agent-sidebar-card em{position:relative;z-index:1;font-style:normal;color:var(--text-faint);font-size:12px;letter-spacing:.08em;text-transform:uppercase}.agent-sidebar-status{position:relative;z-index:1;display:inline-flex;align-items:center;gap:8px;margin-top:10px;font-weight:700;color:var(--warn)}.agent-sidebar-status i{width:10px;height:10px;border-radius:999px;background:currentColor;box-shadow:0 0 0 3px color-mix(in srgb,currentColor 16%,transparent),0 0 12px currentColor}.agent-sidebar-card small{position:relative;z-index:1;width:min(82%,240px);min-height:34px;color:var(--text-muted);font-family:var(--mono);font-size:12px;line-height:1.45;display:block;overflow:hidden}.agent-sidebar-foot{position:relative;z-index:1;margin-top:10px;padding-bottom:2px;font-family:var(--mono);font-size:11px;line-height:1.5;color:var(--text-faint)}.agent-sidebar-foot b{color:var(--text-main)}.agent-content-card{min-height:306px;margin-bottom:12px}.agent-content-card .agent-sidebar-avatar{width:112px;height:112px}.agent-content-card .agent-sidebar-avatar canvas{width:112px;height:112px}
     .agent-card-icon,.agent-card-settings{position:absolute;top:14px;z-index:2;width:32px;height:32px;padding:0;border-radius:9px;display:grid;place-items:center;background:rgba(10,10,12,.88);border:1px solid var(--agent-border-soft);color:var(--accent);box-shadow:0 8px 18px rgba(0,0,0,.24),0 0 14px var(--agent-glow)}.agent-card-icon{left:14px}.agent-card-settings{right:14px;color:#8b929e;border-color:rgba(148,163,184,.22);background:rgba(14,15,18,.86);box-shadow:0 8px 18px rgba(0,0,0,.24)}.agent-card-settings:hover{color:#c3cad5;border-color:rgba(148,163,184,.34);background:rgba(148,163,184,.075);filter:none}.agent-card-icon svg,.agent-card-settings svg{width:16px;height:16px;display:block;fill:none;stroke:currentColor;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round}.agent-card-icon svg.hermes-card-logo{width:18px;height:18px;fill:#fff;stroke:none;filter:drop-shadow(0 0 6px rgba(255,255,255,.38))}.agent-card-icon svg.hermes-card-logo path{fill:#fff;stroke:none}
     .workspace{min-width:0;position:relative;background:transparent}.iconbtn{width:32px;height:32px;border-radius:var(--radius-sm);display:grid;place-items:center;color:var(--text-muted);border:1px solid var(--border-subtle);background:transparent;font-family:var(--mono);font-size:12px;transition:background .15s,border-color .15s,color .15s}.iconbtn:hover{color:var(--accent);border-color:var(--agent-border);background:var(--agent-surface)}.iconbtn svg{width:16px;height:16px;display:block;fill:none;stroke:currentColor;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round;transition:transform .2s ease}
 
     .settings-modal{position:fixed;inset:0;z-index:160;display:none;align-items:center;justify-content:center;padding:22px;background:rgba(0,0,0,.68);backdrop-filter:blur(12px)}
-    .settings-modal.open{display:flex}.settings-panel{width:min(720px,100%);border:1px solid var(--border);border-radius:20px;background:linear-gradient(180deg,#101013,#070708);box-shadow:var(--shadow-pop);overflow:hidden}.settings-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 18px;border-bottom:1px solid var(--border-subtle)}.settings-head h2{margin:0;font-size:16px}.settings-head p{margin:3px 0 0;color:var(--text-dim);font-family:var(--mono);font-size:11px}.settings-body{display:grid;gap:14px;padding:18px}.settings-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.settings-field{display:grid;gap:8px}.settings-field label{color:var(--text-faint);font-family:var(--mono);font-size:10.5px;letter-spacing:.14em;text-transform:uppercase}.settings-field input,.settings-field select{height:40px}.settings-actions{display:flex;gap:10px;justify-content:flex-end;padding:14px 18px;border-top:1px solid var(--border-subtle);background:rgba(255,255,255,.015)}.settings-summary{border:1px solid var(--border-subtle);border-radius:14px;padding:12px;background:rgba(255,255,255,.025);display:grid;gap:8px}.settings-summary-row{display:flex;justify-content:space-between;gap:12px;color:var(--text-dim);font-family:var(--mono);font-size:11px}.settings-summary-row b{color:var(--text-main);font-weight:600;text-align:right;word-break:break-all}.settings-agent-card{border:1px solid var(--agent-border-soft);border-radius:16px;padding:14px;background:radial-gradient(260px 120px at 0% 0%,var(--agent-surface),transparent 70%),rgba(255,255,255,.018);display:grid;gap:12px;box-shadow:inset 0 1px 0 rgba(255,255,255,.04)}.settings-agent-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px}.settings-agent-card-head strong{color:var(--text-main);font-size:12px;letter-spacing:.08em;text-transform:uppercase}.settings-agent-card-head span{min-width:0;max-width:52%;color:var(--text-faint);font-family:var(--mono);font-size:10px;line-height:1.35;text-align:right}.settings-color-row{display:grid;grid-template-columns:64px minmax(0,1fr);gap:14px;align-items:center}.settings-color-row input[type="color"]{width:58px;height:42px;box-sizing:border-box;padding:3px;border-radius:14px;border-color:var(--agent-border);background:#050506;cursor:pointer}.settings-color-row input[type="text"]{width:100%;font-family:var(--mono);letter-spacing:.04em}.settings-env{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.env-pill{border:1px solid var(--border-subtle);border-radius:10px;padding:8px;background:rgba(255,255,255,.02);font-family:var(--mono);font-size:10px;color:var(--text-dim)}.env-pill.configured{border-color:var(--agent-border);color:var(--accent)}.env-pill span{display:block;color:var(--text-faint);margin-bottom:4px}.modal-status{min-height:18px;color:var(--warn);font-family:var(--mono);font-size:11px}
-    .content{padding:24px 28px 42px}.page-stack{display:flex;flex-direction:column;gap:18px;max-width:1240px;margin:0 auto}.hero{border:1px solid var(--border-subtle);border-radius:var(--radius-lg);padding:22px 24px;background:radial-gradient(800px 200px at 0% 0%,var(--agent-surface),transparent 60%),linear-gradient(180deg,var(--bg-card),var(--bg-rail-2));box-shadow:var(--shadow-card);display:grid;grid-template-columns:minmax(0,1.45fr) minmax(280px,.85fr);gap:22px;overflow:hidden;position:relative}.hero::after{content:"";position:absolute;right:-160px;top:-160px;width:360px;height:360px;border-radius:50%;background:radial-gradient(circle, var(--agent-surface-strong), transparent 64%);pointer-events:none}.eyebrow{color:var(--accent);letter-spacing:.18em;font-family:var(--mono);font-size:10.5px;text-transform:uppercase;margin-bottom:12px}.hero h1{font-size:clamp(52px,7vw,92px);line-height:.86;margin:0 0 12px;letter-spacing:-.075em;font-weight:850}.hero p{margin:0;color:var(--text-muted);line-height:1.5;font-size:13.5px;max-width:760px}.hero .badges{display:flex;flex-wrap:wrap;gap:6px;margin-top:14px}.hero-panel{position:relative;z-index:1;border:1px solid var(--border-subtle);border-radius:14px;background:rgba(5,5,7,.62);padding:14px;display:grid;gap:12px;align-content:start}.mini-metrics{display:grid;grid-template-columns:1fr 1fr;gap:8px}.metric{border:1px solid var(--border-subtle);border-radius:10px;background:rgba(255,255,255,.025);padding:10px 11px;color:var(--text-dim);font-family:var(--mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase}.metric b{display:block;margin-top:4px;color:var(--text-muted);font-size:11px;letter-spacing:.02em;text-transform:none}.badge{display:inline-flex;gap:5px;align-items:center;border:1px solid var(--border);border-radius:999px;padding:2px 8px;color:var(--text-muted);background:rgba(255,255,255,.02);font-size:11px;font-family:var(--mono);letter-spacing:.02em}.hero .badge.ok,.panel-head .badge.ok,.panel-head .badge.live-feed{color:#a7f3d0;border-color:rgba(34,197,94,.35);background:rgba(34,197,94,.08)}.panel-head .badge.offline{color:#fecaca;border-color:rgba(239,68,68,.42);background:rgba(239,68,68,.10)}.badge.warn{color:#fde68a;border-color:rgba(245,158,11,.35);background:rgba(245,158,11,.08)}.hero .badge.accent{color:var(--text-dim);border-color:var(--border);background:rgba(255,255,255,.02)}.hero .badge.accent.voice-ready{color:#a7f3d0;border-color:rgba(34,197,94,.35);background:rgba(34,197,94,.08)}.hero .badge.info{color:#bfdbfe;border-color:rgba(96,165,250,.35);background:rgba(96,165,250,.08)}.panel-head .badge.accent{color:var(--accent);border-color:var(--agent-border);background:var(--agent-surface)}.panel-head .badge.accent.live-feed{color:#a7f3d0;border-color:rgba(34,197,94,.35);background:rgba(34,197,94,.08)}.panel-head .badge.info{color:var(--accent);border-color:var(--agent-border);background:var(--agent-surface)}
+    .settings-modal.open{display:flex}.settings-panel{width:min(720px,100%);max-height:calc(100dvh - 44px);display:flex;flex-direction:column;border:1px solid var(--border);border-radius:20px;background:linear-gradient(180deg,#101013,#070708);box-shadow:var(--shadow-pop);overflow:hidden}.settings-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 18px;border-bottom:1px solid var(--border-subtle)}.settings-head h2{margin:0;font-size:16px}.settings-head p{margin:3px 0 0;color:var(--text-dim);font-family:var(--mono);font-size:11px}.settings-body{display:grid;gap:14px;padding:18px;overflow:auto}.settings-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.settings-field{display:grid;gap:8px}.settings-field label{color:var(--text-faint);font-family:var(--mono);font-size:10.5px;letter-spacing:.14em;text-transform:uppercase}.settings-field input,.settings-field select{height:40px}.settings-actions{display:flex;gap:10px;justify-content:flex-end;padding:14px 18px;border-top:1px solid var(--border-subtle);background:rgba(255,255,255,.015)}.settings-summary{border:1px solid var(--border-subtle);border-radius:14px;padding:12px;background:rgba(255,255,255,.025);display:grid;gap:8px}.settings-summary-row{display:flex;justify-content:space-between;gap:12px;color:var(--text-dim);font-family:var(--mono);font-size:11px}.settings-summary-row b{color:var(--text-main);font-weight:600;text-align:right;word-break:break-all}.settings-agent-card{border:1px solid var(--agent-border-soft);border-radius:16px;padding:14px;background:radial-gradient(260px 120px at 0% 0%,var(--agent-surface),transparent 70%),rgba(255,255,255,.018);display:grid;gap:12px;box-shadow:inset 0 1px 0 rgba(255,255,255,.04)}.settings-agent-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px}.settings-agent-card-head strong{color:var(--text-main);font-size:12px;letter-spacing:.08em;text-transform:uppercase}.settings-agent-card-head span{min-width:0;max-width:52%;color:var(--text-faint);font-family:var(--mono);font-size:10px;line-height:1.35;text-align:right}.settings-color-row{display:grid;grid-template-columns:64px minmax(0,1fr);gap:14px;align-items:center}.settings-color-row input[type="color"]{width:58px;height:42px;box-sizing:border-box;padding:3px;border-radius:14px;border-color:var(--agent-border);background:#050506;cursor:pointer}.settings-color-row input[type="text"]{width:100%;font-family:var(--mono);letter-spacing:.04em}.settings-env{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.env-pill{border:1px solid var(--border-subtle);border-radius:10px;padding:8px;background:rgba(255,255,255,.02);font-family:var(--mono);font-size:10px;color:var(--text-dim)}.env-pill.configured{border-color:var(--agent-border);color:var(--accent)}.env-pill span{display:block;color:var(--text-faint);margin-bottom:4px}.modal-status{min-height:18px;color:var(--warn);font-family:var(--mono);font-size:11px}
+    .settings-secret-card{border-color:var(--agent-border-soft);background:radial-gradient(260px 120px at 0% 0%,var(--agent-surface),transparent 70%),rgba(255,255,255,.018)}.settings-secret-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px;align-items:end}.settings-secret-row input{min-width:0}.settings-secret-row .secondary{height:40px;padding:0 12px}.secret-icon-btn{height:40px!important;width:44px;padding:0;display:grid;place-items:center;color:var(--text-muted)}.secret-icon-btn svg{width:18px;height:18px}.secret-icon-btn.copied{color:var(--ok);border-color:rgba(34,197,94,.5)}.settings-secret-note{color:var(--text-faint);font-family:var(--mono);font-size:10.5px;line-height:1.45}.settings-secret-status{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.settings-secret-status .badge{height:24px}.settings-secret-status .badge.locked{color:#a7f3d0;border-color:rgba(34,197,94,.35);background:rgba(34,197,94,.08)}.settings-secret-status .badge.missing{color:#fde68a;border-color:rgba(245,158,11,.35);background:rgba(245,158,11,.08)}
+    .content{padding:24px 28px 42px}.page-stack{display:flex;flex-direction:column;gap:18px;max-width:1240px;margin:0 auto}.hero{border:1px solid var(--border-subtle);border-radius:var(--radius-lg);padding:22px 24px;background:radial-gradient(800px 200px at 0% 0%,var(--agent-surface),transparent 60%),linear-gradient(180deg,var(--bg-card),var(--bg-rail-2));box-shadow:var(--shadow-card);display:grid;grid-template-columns:minmax(0,1.45fr) minmax(280px,.85fr);gap:22px;overflow:hidden;position:relative}.hero::after{content:"";position:absolute;right:-160px;top:-160px;width:360px;height:360px;border-radius:50%;background:radial-gradient(circle, var(--agent-surface-strong), transparent 64%);pointer-events:none}.eyebrow{color:var(--accent);letter-spacing:.18em;font-family:var(--mono);font-size:10.5px;text-transform:uppercase;margin-bottom:12px}.hero h1{font-size:clamp(52px,7vw,92px);line-height:.86;margin:0 0 12px;letter-spacing:-.075em;font-weight:850}.hero p{margin:0;color:var(--text-muted);line-height:1.5;font-size:13.5px;max-width:760px}.hero .badges{display:flex;flex-wrap:wrap;gap:6px;margin-top:14px}.hero-profile-picker{display:grid;gap:10px}.hero-profile-select-wrap{position:relative}.hero-profile-select-wrap::after{content:"⌄";position:absolute;right:13px;top:50%;transform:translateY(-55%);color:var(--accent);pointer-events:none;font-size:16px}.hero-profile-select-wrap select{width:100%;height:44px;padding:0 38px 0 14px;border:1px solid var(--agent-border-soft);border-radius:13px;background:linear-gradient(180deg,rgba(255,255,255,.045),rgba(255,255,255,.014));color:var(--text-main);font-family:var(--mono);font-size:12px;letter-spacing:.01em;box-shadow:inset 0 1px 0 rgba(255,255,255,.04),0 0 18px rgba(0,0,0,.18);appearance:none}.hero-profile-select-wrap select:focus{outline:none;border-color:var(--agent-border);box-shadow:0 0 0 3px var(--agent-surface),0 0 28px var(--agent-glow)}.hero-panel{position:relative;z-index:1;border:1px solid var(--border-subtle);border-radius:14px;background:rgba(5,5,7,.62);padding:14px;display:grid;gap:12px;align-content:start}.mini-metrics{display:grid;grid-template-columns:1fr 1fr;gap:8px}.metric{border:1px solid var(--border-subtle);border-radius:10px;background:rgba(255,255,255,.025);padding:10px 11px;color:var(--text-dim);font-family:var(--mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase}.metric b{display:block;margin-top:4px;color:var(--text-muted);font-size:11px;letter-spacing:.02em;text-transform:none}.badge{display:inline-flex;gap:5px;align-items:center;border:1px solid var(--border);border-radius:999px;padding:2px 8px;color:var(--text-muted);background:rgba(255,255,255,.02);font-size:11px;font-family:var(--mono);letter-spacing:.02em}.hero .badge.ok,.panel-head .badge.ok,.panel-head .badge.live-feed{color:#a7f3d0;border-color:rgba(34,197,94,.35);background:rgba(34,197,94,.08)}.panel-head .badge.offline{color:#fecaca;border-color:rgba(239,68,68,.42);background:rgba(239,68,68,.10)}.badge.warn{color:#fde68a;border-color:rgba(245,158,11,.35);background:rgba(245,158,11,.08)}.hero .badge.accent{color:var(--text-dim);border-color:var(--border);background:rgba(255,255,255,.02)}.hero .badge.accent.voice-ready{color:#a7f3d0;border-color:rgba(34,197,94,.35);background:rgba(34,197,94,.08)}.hero .badge.info{color:#bfdbfe;border-color:rgba(96,165,250,.35);background:rgba(96,165,250,.08)}.panel-head .badge.accent{color:var(--accent);border-color:var(--agent-border);background:var(--agent-surface)}.panel-head .badge.accent.live-feed{color:#a7f3d0;border-color:rgba(34,197,94,.35);background:rgba(34,197,94,.08)}.panel-head .badge.info{color:var(--accent);border-color:var(--agent-border);background:var(--agent-surface)}
 
     .dashboard-grid{display:grid;grid-template-columns:330px minmax(0,1fr);gap:18px;align-items:stretch}.dashboard-grid>.panel{min-height:0}.panel{background:var(--bg-card);border:1px solid var(--border-subtle);border-radius:var(--radius-lg);box-shadow:var(--shadow-card);overflow:hidden}.panel-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid var(--border-subtle);background:linear-gradient(180deg,rgba(255,255,255,.018),transparent)}.panel-title{display:flex;align-items:center;gap:10px;min-width:0}.panel-title h2{margin:0;font-size:13px;letter-spacing:.02em}.panel-title p{margin:2px 0 0;color:var(--text-dim);font-family:var(--mono);font-size:10.5px}.panel-icon{width:34px;height:34px;border-radius:8px;background:#0a0a0c;border:1px solid var(--agent-border-soft);display:grid;place-items:center;color:var(--accent);box-shadow:0 0 22px var(--agent-glow);font-family:var(--mono);font-weight:900}.panel-icon.agent-corner-avatar{overflow:hidden;padding:2px}.panel-icon.agent-corner-avatar canvas{width:30px;height:30px;display:block;image-rendering:pixelated}.panel-icon svg{width:17px;height:17px;display:block;fill:none;stroke:currentColor;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round}.panel-body{padding:16px}
     .avatar-stage{position:relative;min-height:226px;display:grid;place-items:center;border:1px solid var(--agent-border-soft);border-radius:28px;background:linear-gradient(145deg, rgba(255,255,255,.045), rgba(255,255,255,.012));box-shadow:inset 0 1px 0 rgba(255,255,255,.05), 0 24px 70px rgba(0,0,0,.26);overflow:hidden;isolation:isolate}.avatar-stage::before{content:"";position:absolute;inset:18px;border:1px solid rgba(255,255,255,.04);border-radius:22px;background-image:linear-gradient(rgba(255,255,255,.03) 1px, transparent 1px),linear-gradient(90deg, rgba(255,255,255,.03) 1px, transparent 1px);background-size:18px 18px;mask-image:radial-gradient(circle, #000, transparent 72%)}.avatar-stage::after{display:none}.nereus-agent-grid-glow{display:none}.nereus-agent-grid-avatar{position:relative;z-index:1;width:132px;height:132px;display:grid;place-items:center;image-rendering:pixelated}.nereus-agent-grid-avatar canvas{display:block;width:132px;height:132px;image-rendering:pixelated}.agent-avatar canvas{display:block;width:30px;height:30px;image-rendering:pixelated}
     .voice-mode{display:grid;grid-template-columns:1fr;gap:10px;margin-top:12px}.voice-controls{display:grid;grid-template-columns:1fr;gap:10px}.voice-controls[hidden],.voice-note[hidden],.audio-setting-hidden{display:none!important}.voice-note{margin:0;padding:12px;border-radius:var(--radius);color:var(--text-muted);background:var(--agent-surface);border:1px solid var(--agent-border-soft);font-size:12px;line-height:1.45}.voice-action-grid{display:grid;grid-template-columns:1fr;gap:10px}.mic-icon{width:16px;height:16px;display:block}.voice-action-grid button{height:44px;width:100%;border:1px solid var(--border-subtle);background:rgba(255,255,255,.025);color:var(--text-muted)}.voice-action-grid button.armed,.voice-action-grid button.listening{background:var(--agent-surface-strong);border-color:var(--agent-border);color:var(--accent);box-shadow:0 0 18px var(--agent-glow)}.voice-action-grid button.listening{animation:pulseListen 1.2s ease-in-out infinite}@keyframes pulseListen{0%,100%{box-shadow:0 0 0 transparent}50%{box-shadow:0 0 28px var(--agent-glow)}}
     .slider-wrap{padding:12px;border-radius:var(--radius);background:rgba(255,255,255,.025);border:1px solid var(--border-subtle);min-width:0}.slider-label{display:flex;justify-content:space-between;gap:10px;color:var(--text-faint);font-family:var(--mono);font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;margin-bottom:10px}.slider-label strong{color:var(--text-main);letter-spacing:.04em}.personality-toggle{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;padding:4px;border-radius:14px;background:rgba(0,0,0,.34);border:1px solid rgba(255,255,255,.07)}.personality-option{height:34px;padding:0 8px;border-radius:10px;border:1px solid transparent;background:transparent;color:var(--text-dim);font-family:var(--mono);font-size:10px;font-weight:850;letter-spacing:.08em;text-transform:uppercase}.personality-option:hover{color:var(--text-muted);border-color:rgba(255,255,255,.12);background:rgba(255,255,255,.025)}.personality-option.active{color:var(--accent);border-color:var(--agent-border);background:linear-gradient(180deg,var(--agent-surface-strong),var(--agent-surface));box-shadow:0 0 18px var(--agent-glow),inset 0 1px 0 rgba(255,255,255,.06)}input[type="range"]{width:100%;accent-color:var(--accent)}select{width:100%;outline:none;font-size:13px}select:focus,textarea:focus{border-color:var(--agent-border);box-shadow:0 0 0 3px var(--agent-surface)}
     .chat-panel{min-width:0;display:flex;flex-direction:column;max-height:100%;min-height:0}.control-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:stretch;margin-bottom:14px}.input-row{display:grid;grid-template-columns:minmax(260px,1fr) 84px minmax(170px,200px);gap:10px;align-items:stretch;min-width:0}textarea{min-height:96px;max-height:220px;resize:none;border-radius:var(--radius);padding:15px 16px;background:#070708;outline:none;line-height:1.45}.status{min-height:22px;color:var(--warn);margin-top:12px;font-family:var(--mono);font-size:12px;letter-spacing:.06em}.feed{display:flex;flex-direction:column;gap:10px;height:min(46vh,440px);min-height:320px;overflow:auto;padding:16px;background:radial-gradient(560px 180px at 50% 0%, var(--agent-surface), transparent 64%),linear-gradient(rgba(255,255,255,.012) 1px, transparent 1px),linear-gradient(90deg, rgba(255,255,255,.012) 1px, transparent 1px),#09090a;background-size:auto,32px 32px,32px 32px,auto;border-top:1px solid var(--border-subtle)}.msg{border:1px solid var(--border-subtle);border-radius:var(--radius);padding:12px 14px;background:rgba(255,255,255,.025);white-space:pre-wrap;line-height:1.5;color:var(--text-main);box-shadow:0 8px 20px rgba(0,0,0,.16)}.msg .role{display:block;margin-bottom:7px;color:var(--text-faint);font-family:var(--mono);font-size:10.5px;letter-spacing:.16em;text-transform:uppercase}.user{align-self:flex-end;width:min(760px,88%);border-color:var(--agent-border-soft);background:var(--agent-surface)}.bot{align-self:flex-start;width:min(860px,92%)}.mission{border-color:rgba(245,158,11,.26);background:rgba(245,158,11,.06)}.error{border-color:rgba(239,68,68,.45);color:#fecdd3}.msg.thinking{border-color:var(--agent-border-soft);background:linear-gradient(180deg,var(--agent-surface),rgba(255,255,255,.018));color:var(--text-muted)}.thinking-line{display:inline-flex;align-items:center;gap:8px;color:var(--text-muted);font-family:var(--mono);font-size:12px;letter-spacing:.04em}.thinking-dots{display:inline-flex;gap:4px;align-items:center}.thinking-dots i{width:6px;height:6px;border-radius:999px;background:var(--accent);box-shadow:0 0 10px var(--agent-glow);opacity:.35;animation:thinkingDot 1s ease-in-out infinite}.thinking-dots i:nth-child(2){animation-delay:.16s}.thinking-dots i:nth-child(3){animation-delay:.32s}@keyframes thinkingDot{0%,80%,100%{transform:translateY(0);opacity:.32}40%{transform:translateY(-4px);opacity:1}}
-    .btn,button{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:34px;padding:0 14px;border-radius:var(--radius-sm);background:var(--accent);color:#02131a;font-weight:700;font-size:13px;border:0;letter-spacing:.01em;line-height:1;white-space:nowrap;cursor:pointer;font-family:inherit;transition:filter .12s,border-color .12s,background .12s,color .12s,transform .12s}.btn:hover,button:hover{filter:brightness(1.08);transform:translateY(-1px)}button:disabled{opacity:.55;cursor:not-allowed;filter:none;transform:none}.btn.secondary,button.secondary,#chatBtn{background:var(--bg-card);color:var(--text-main);border:1px solid var(--border);font-weight:600}.btn.secondary:hover,button.secondary:hover,#chatBtn:hover{background:var(--agent-surface);border-color:var(--agent-border);color:var(--accent)}.input-row button{height:96px;min-height:96px;padding:0 12px}#missionBtn{background:var(--accent);color:#02131a;border:0;white-space:normal;text-align:center;line-height:1.14}.chat-panel .panel-body{padding:16px 16px 0;flex:0 0 auto}.chat-panel .feed{flex:1 1 auto;min-height:0;height:auto;max-height:none}.personality-toggle button.personality-option{height:34px;padding:0 8px;border-radius:10px;border:1px solid transparent;background:transparent;color:var(--text-dim);font-family:var(--mono);font-size:10px;font-weight:850;letter-spacing:.08em;text-transform:uppercase;box-shadow:none}.personality-toggle button.personality-option:hover{color:var(--text-muted);border-color:rgba(255,255,255,.12);background:rgba(255,255,255,.025)}.personality-toggle button.personality-option.active{color:var(--accent);border-color:var(--agent-border);background:linear-gradient(180deg,var(--agent-surface-strong),var(--agent-surface));box-shadow:0 0 18px var(--agent-glow),inset 0 1px 0 rgba(255,255,255,.06)}
+    .btn,button{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:34px;padding:0 14px;border-radius:var(--radius-sm);background:var(--accent);color:#02131a;font-weight:700;font-size:13px;border:0;letter-spacing:.01em;line-height:1;white-space:nowrap;cursor:pointer;font-family:inherit;transition:filter .12s,border-color .12s,background .12s,color .12s,transform .12s}.btn:hover,button:hover{filter:brightness(1.08);transform:translateY(-1px)}button:disabled{opacity:.55;cursor:not-allowed;filter:none;transform:none}.btn.secondary,button.secondary,#chatBtn{background:var(--bg-card);color:var(--text-main);border:1px solid var(--border);font-weight:600}.btn.secondary:hover,button.secondary:hover,#chatBtn:hover{background:var(--agent-surface);border-color:var(--agent-border);color:var(--accent)}.input-row button{height:96px;min-height:96px;padding:0 12px}#missionBtn{background:var(--accent);color:#02131a;border:0;white-space:normal;text-align:center;line-height:1.08;flex-direction:column;gap:5px}#missionBtn span{display:block}#missionBtn small{display:block;color:rgba(2,19,26,.72);font-family:var(--mono);font-size:9px;font-weight:850;letter-spacing:.12em;text-transform:uppercase}#missionBtn:disabled small{color:var(--text-faint)}.chat-panel .panel-body{padding:16px 16px 0;flex:0 0 auto}.chat-panel .feed{flex:1 1 auto;min-height:0;height:auto;max-height:none}.personality-toggle button.personality-option{height:34px;padding:0 8px;border-radius:10px;border:1px solid transparent;background:transparent;color:var(--text-dim);font-family:var(--mono);font-size:10px;font-weight:850;letter-spacing:.08em;text-transform:uppercase;box-shadow:none}.personality-toggle button.personality-option:hover{color:var(--text-muted);border-color:rgba(255,255,255,.12);background:rgba(255,255,255,.025)}.personality-toggle button.personality-option.active{color:var(--accent);border-color:var(--agent-border);background:linear-gradient(180deg,var(--agent-surface-strong),var(--agent-surface));box-shadow:0 0 18px var(--agent-glow),inset 0 1px 0 rgba(255,255,255,.06)}
     .agent-card-controls{position:relative;z-index:2;width:100%;margin-top:16px;padding:12px;border:1px solid var(--agent-border-soft);border-radius:20px;background:linear-gradient(180deg,rgba(5,12,16,.82),rgba(5,5,7,.58));box-shadow:inset 0 1px 0 rgba(255,255,255,.045),0 14px 34px rgba(0,0,0,.20);backdrop-filter:blur(10px)}.agent-card-controls .mic-engine-wrap{padding:10px 11px;border-radius:15px;background:rgba(255,255,255,.025);border-color:var(--agent-border-soft)}.agent-card-controls .slider-label{margin-bottom:8px;font-size:9.5px;letter-spacing:.16em}.agent-card-controls .slider-label strong{font-size:9.5px;font-weight:800;letter-spacing:.11em;color:var(--text-muted)}.agent-card-controls select{height:38px;border-radius:12px;background:rgba(3,5,7,.72);border-color:var(--agent-border-soft);color:var(--text-muted);font-size:12px}.agent-card-controls .voice-note{font-size:10.5px;text-align:left}.voice-action-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:2px}.voice-action-grid button{width:100%;min-width:0;height:48px;border-radius:15px;border:1px solid rgba(255,255,255,.10);background:rgba(255,255,255,.025);color:rgba(236,246,250,.45);font-family:var(--mono);font-size:11px;letter-spacing:.16em;text-transform:uppercase;font-weight:850;box-shadow:inset 0 1px 0 rgba(255,255,255,.035);transition:transform .14s ease,filter .14s ease,border-color .16s ease,box-shadow .16s ease,background .16s ease,color .16s ease}.voice-action-grid button:hover{filter:brightness(1.08);transform:translateY(-1px);color:var(--text-muted);border-color:rgba(255,255,255,.18)}.speaker-icon,.mic-icon,.recording-icon{width:17px;height:17px;display:block;flex:0 0 auto}.voice-action-grid button.armed#audioBtn{color:var(--accent);border:1px solid var(--agent-border);background:linear-gradient(180deg,var(--agent-surface-strong),var(--agent-surface));box-shadow:0 0 0 1px var(--agent-border-soft),0 0 24px var(--agent-glow),inset 0 1px 0 rgba(255,255,255,.07)}.voice-action-grid button.armed#micBtn{color:var(--accent);border:1px solid var(--agent-border);background:linear-gradient(180deg,var(--agent-surface-strong),var(--agent-surface));box-shadow:0 0 0 1px var(--agent-border-soft),0 0 26px var(--agent-glow),inset 0 1px 0 rgba(255,255,255,.07)}.recording-icon .recording-dot{transform-origin:center;animation:recordPulse 1.15s ease-in-out infinite}@keyframes recordPulse{0%,100%{opacity:.9;transform:scale(.86);filter:drop-shadow(0 0 2px rgba(255,59,76,.45))}50%{opacity:1;transform:scale(1.18);filter:drop-shadow(0 0 10px rgba(255,59,76,.85))}}
     .agent-card-actions{position:relative;z-index:2;width:100%;margin-top:10px}.mic-settings-toggle{position:relative;z-index:2;margin-top:4px;height:auto;min-height:28px;padding:3px 8px;border:0;background:transparent;color:var(--text-faint);font-family:var(--mono);font-size:10px;font-weight:750;letter-spacing:.12em;text-transform:uppercase;text-decoration:underline;text-decoration-color:rgba(255,255,255,.16);text-underline-offset:4px}.mic-settings-toggle:hover{background:transparent;color:var(--accent);text-decoration-color:var(--agent-border);filter:none;transform:none}.agent-card-controls[hidden]{display:none!important}.agent-card-controls-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;color:var(--text-faint);font-family:var(--mono);font-size:9.5px;font-weight:850;letter-spacing:.16em;text-transform:uppercase}.agent-card-controls-head .iconbtn{width:26px;height:26px;border-radius:8px;font-size:16px;line-height:1}.agent-card-controls .mic-note{margin-top:10px}.agent-card-controls .mic-engine-wrap{margin:0}.agent-card-controls .voice-controls{margin-top:10px}
 
@@ -1496,14 +1648,65 @@ HTML = r"""<!doctype html>
 
     .workspace-browser-panel{grid-column:1/-1}.workspace-browser-panel .panel-body{display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:12px;padding:12px;min-height:460px;height:calc(100dvh - 96px)}.workspace-browser-panel:not([open])>.panel-head{border-bottom:0}.workspace-file-pane{min-height:0;height:100%;display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--border-subtle);border-radius:14px;background:rgba(255,255,255,.014)}.workspace-file-head{display:grid;gap:10px;padding:12px;border-bottom:1px solid var(--border-subtle);background:rgba(255,255,255,.018)}.workspace-file-head-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:start}.workspace-file-head-row .workspace-preview-title{min-width:0}.workspace-file-head-row .workspace-preview-title h3{margin:0;font-size:13px}.workspace-file-head-row .workspace-preview-title p{margin:4px 0 0;color:var(--text-dim);font-family:var(--mono);font-size:10.5px}.workspace-toolbar{display:grid;grid-template-columns:minmax(0,1fr) minmax(260px,420px);gap:10px;align-items:center;padding:10px 12px;border:1px solid var(--border-subtle);border-radius:14px;background:rgba(255,255,255,.014)}.workspace-crumbs{display:flex;align-items:center;justify-content:flex-start;gap:5px;min-width:0;overflow:auto;padding:2px 0}.workspace-crumbs button{height:28px;padding:0 9px;border:1px solid var(--border-subtle);border-radius:999px;background:rgba(255,255,255,.018);color:var(--text-muted);font-family:var(--mono);font-size:10.5px}.workspace-crumbs button:hover{color:var(--accent);border-color:var(--agent-border);background:var(--agent-surface)}.workspace-search{display:flex;gap:8px;align-items:center}.workspace-search input{height:32px;min-width:0;width:100%;font-family:var(--mono);font-size:11px}.workspace-search button{height:32px;flex:0 0 auto}.workspace-browser-layout{display:grid;grid-template-columns:var(--workspace-left,30%) 8px minmax(0,1fr);gap:8px;min-height:0;height:100%}.workspace-resize-handle{align-self:stretch;display:grid;place-items:center;cursor:col-resize;border-radius:8px;background:transparent;border:0;transition:background .15s}.workspace-resize-handle .grip{display:block;width:3px;height:42px;border-radius:3px;background:var(--border-subtle);transition:background .15s,transform .15s,box-shadow .15s}.workspace-resize-handle:hover .grip,.workspace-resize-handle:focus-visible .grip,body.workspace-resizing .workspace-resize-handle .grip{background:var(--accent);transform:scaleY(1.35);box-shadow:0 0 14px var(--agent-glow)}body.workspace-resizing{cursor:col-resize;user-select:none}.workspace-file-list{flex:1;min-height:0;height:auto;overflow:auto;background:transparent}.workspace-preview{min-height:0;height:100%;display:flex;flex-direction:column;overflow:hidden;border:1px solid var(--border-subtle);border-radius:14px;background:rgba(255,255,255,.014)}.workspace-row{width:100%;height:auto;display:grid;grid-template-columns:36px minmax(0,1fr);grid-template-rows:auto auto;column-gap:10px;row-gap:4px;align-items:center;padding:9px 10px;border-bottom:1px solid var(--border-subtle);background:transparent;color:var(--text-muted);text-align:left;border-radius:0}.workspace-row:hover,.workspace-row.active{border-color:var(--agent-border);background:var(--agent-surface);color:var(--text-main);filter:none;transform:translateY(-1px)}.workspace-row.locked{opacity:.66}.workspace-file-icon{grid-row:1 / span 2;width:34px;height:34px;border-radius:10px;display:grid;place-items:center;border:1px solid var(--border);background:#060607;color:var(--text-muted)}.workspace-file-icon svg{width:20px;height:20px;display:block}.workspace-row.dir .workspace-file-icon{background:rgba(245,158,11,.08);border-color:rgba(245,158,11,.25)}.workspace-file-main{grid-column:2;grid-row:1;min-width:0}.workspace-file-main strong{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;color:var(--text-main)}.workspace-file-main em{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-style:normal;font-family:var(--mono);font-size:10px;color:var(--text-faint);margin-top:2px}.workspace-row-tags{grid-column:2;grid-row:2;display:flex;gap:5px;align-items:center;justify-content:flex-start;flex-wrap:wrap}.workspace-row-tags .badge{font-size:10px;padding:1px 6px}.workspace-row-tags .badge.preview-badge{color:var(--accent);border-color:rgba(120,226,255,.35);background:rgba(120,226,255,.08)}.workspace-preview-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:12px;border-bottom:1px solid var(--border-subtle);background:rgba(255,255,255,.018)}.workspace-preview-title{min-width:0}.workspace-preview-title h3{margin:0;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.workspace-preview-title p{margin:4px 0 0;color:var(--text-dim);font-family:var(--mono);font-size:10.5px;word-break:break-all}.workspace-preview-actions{display:flex;gap:6px;align-items:center;flex:0 0 auto}.workspace-preview-body{padding:12px;min-height:0;flex:1;display:flex;flex-direction:column;overflow:auto}.workspace-preview-body pre{box-sizing:border-box;flex:1;min-height:100%;margin:0;max-height:none;overflow:auto;white-space:pre-wrap;word-break:break-word;font-family:var(--mono);font-size:11px;line-height:1.55;color:var(--text-muted);background:#070708;border:1px solid var(--border-subtle);border-radius:12px;padding:12px}.workspace-preview-body .html-preview-frame{box-sizing:border-box;display:block;flex:1;min-height:100%;height:100%;width:100%;border:1px solid var(--border-subtle);border-radius:12px;background:#fff}.workspace-preview-body img{display:block;max-width:100%;max-height:100%;margin:0 auto;border-radius:12px;border:1px solid var(--border-subtle);background:#050506}.workspace-md-preview{box-sizing:border-box;flex:1;min-height:100%;width:100%;overflow:auto;padding:16px;border:1px solid var(--border-subtle);border-radius:12px;background:rgba(255,255,255,.018);color:var(--text-muted);line-height:1.6;font-size:13px}.workspace-md-preview h1,.workspace-md-preview h2,.workspace-md-preview h3{color:var(--text-main);margin:0 0 10px}.workspace-md-preview code{font-family:var(--mono);font-size:12px;background:rgba(255,255,255,.06);border:1px solid var(--border);border-radius:4px;padding:1px 5px;color:var(--accent)}.workspace-source{color:var(--text-faint);font-family:var(--mono);font-size:10px;word-break:break-all;padding:0 12px 12px}.workspace-empty{padding:18px;color:var(--text-dim);font-family:var(--mono);font-size:11px}.workspace-view-toggle{display:inline-flex;gap:4px;padding:3px;border:1px solid var(--border-subtle);border-radius:999px;background:rgba(0,0,0,.24)}.workspace-view-toggle button{height:26px;padding:0 9px;border-radius:999px;background:transparent;color:var(--text-dim);font-family:var(--mono);font-size:10px}.workspace-view-toggle button.active{background:var(--agent-surface-strong);color:var(--accent);box-shadow:none}.workspace-expand-btn{display:none;width:32px;height:32px;border:1px solid var(--border-subtle);border-radius:10px;background:rgba(255,255,255,.022);color:var(--text-muted);padding:0}.workspace-expand-btn svg{width:15px;height:15px;display:block;fill:none;stroke:currentColor;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round}.workspace-expand-btn:hover{color:var(--accent);border-color:var(--agent-border);background:var(--agent-surface)}.workspace-modal{z-index:170}.workspace-modal[hidden]{display:none!important}.workspace-modal-shell{width:min(960px,100%);display:flex;flex-direction:column;max-height:calc(100dvh - 44px)}.workspace-modal-head h2{margin:0;font-size:16px;color:var(--text-main);word-break:break-word}.workspace-modal-head p{margin:3px 0 0;color:var(--text-dim);font-family:var(--mono);font-size:11px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.workspace-modal-body{flex:1;min-height:0;overflow:auto;padding:16px 18px 18px;display:flex;align-content:start;background:radial-gradient(560px 180px at 50% 0%,var(--agent-surface),transparent 64%),#070708;border-top:0}.workspace-modal-body pre{box-sizing:border-box;width:100%;min-height:100%;margin:0;padding:14px;border:1px solid var(--border-subtle);border-radius:12px;background:#050506;color:var(--text-muted);white-space:pre-wrap;word-break:break-word;font-family:var(--mono);font-size:12px;line-height:1.55}.workspace-modal-body .workspace-md-preview{box-sizing:border-box;width:100%;min-height:100%;max-height:none}.workspace-modal-body .html-preview-frame--modal{flex:1;width:100%;height:auto;max-height:none;min-height:calc(100dvh - 160px);border-radius:12px;background:#fff;border:1px solid var(--border)}body.modal-open{overflow:hidden}@media (max-width:900px){.workspace-browser-layout{grid-template-columns:1fr}.workspace-resize-handle{display:none}.workspace-search{flex-wrap:wrap}.workspace-search input{width:min(100%,320px)}}
     .workspace-nav-group{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex:0 0 auto;flex-wrap:nowrap}.workspace-nav-btn,.workspace-action-btn{height:30px;padding:0 10px;border:1px solid var(--border-subtle);border-radius:999px;background:rgba(255,255,255,.018);color:var(--text-muted);font-family:var(--mono);font-size:10.5px;font-weight:800;letter-spacing:.04em}.workspace-icon-btn{width:32px;height:32px;padding:0;border-radius:9px;display:grid;place-items:center}.workspace-icon-btn svg{width:16px;height:16px;display:block;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}.workspace-nav-btn:hover,.workspace-action-btn:hover{color:var(--accent);border-color:var(--agent-border);background:var(--agent-surface);filter:none}.workspace-nav-btn:disabled{opacity:.42;cursor:not-allowed;color:var(--text-dim);border-color:var(--border-subtle);background:rgba(255,255,255,.012)}.workspace-source-footer{margin:0 -12px -12px;border-top:1px solid var(--border-subtle);background:rgba(5,5,7,.52);padding:9px 14px 12px;color:var(--text-dim);font-family:var(--mono);font-size:10px;line-height:1.35;word-break:break-all}.workspace-copy-row{grid-column:3;grid-row:1 / span 2;align-self:center;width:30px;height:30px;padding:0;border-radius:9px;border:1px solid var(--border-subtle);background:rgba(255,255,255,.018);color:var(--text-dim);font-family:var(--mono);font-size:12px}.workspace-copy-row:hover{color:var(--accent);border-color:var(--agent-border);background:var(--agent-surface);filter:none;transform:none}.workspace-row.copied,.workspace-action-btn.copied,.workspace-nav-btn.copied{border-color:var(--agent-border)!important;background:var(--agent-surface-strong)!important;color:var(--accent)!important}.workspace-preview-actions .workspace-action-btn{display:inline-flex;height:32px;border-radius:10px}.workspace-copy-preview-btn{width:32px;padding:0}.workspace-copy-preview-btn svg{width:15px;height:15px;display:block;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}.workspace-preview-actions .workspace-action-btn[disabled]{display:none}.workspace-file-list .workspace-row{grid-template-columns:36px minmax(0,1fr) 32px}.workspace-file-list .workspace-row .workspace-row-tags{padding-right:2px}.workspace-browser-panel .workspace-browser-layout{height:100%}@media (max-width:900px){.workspace-toolbar{grid-template-columns:1fr}.workspace-file-head-row{grid-template-columns:minmax(0,1fr) auto;align-items:start}.workspace-nav-group{justify-content:flex-end}.workspace-search{width:100%;flex-wrap:wrap}.workspace-crumbs{width:100%;margin-top:0;padding:2px 0}}
+    .ops-tabs{display:grid;gap:12px}.ops-tab-list{display:grid;grid-template-columns:repeat(var(--ops-tab-count,4),minmax(0,1fr));gap:10px;align-items:stretch}.ops-tab.panel-head{width:100%;height:auto;min-height:66px;padding:14px 16px;border:1px solid var(--border-subtle);border-radius:var(--radius-lg);background:linear-gradient(180deg,rgba(255,255,255,.018),transparent);color:var(--text-main);box-shadow:var(--shadow-card);text-align:left;font-weight:inherit;letter-spacing:normal;line-height:normal;white-space:normal}.ops-tab.panel-head:hover{filter:none;transform:translateY(-1px);border-color:var(--agent-border);background:linear-gradient(180deg,var(--agent-surface),transparent)}.ops-tab.panel-head.active{border-color:var(--agent-border);background:linear-gradient(180deg,var(--agent-surface-strong),var(--agent-surface));box-shadow:0 0 0 1px var(--agent-border-soft),var(--shadow-card),0 0 24px var(--agent-glow)}.ops-tab .badge{flex:0 0 auto}.ops-tab-content{min-width:0}.ops-tab-panel:not(.active){display:none!important}.ops-tab-panel.active{display:flex;flex-direction:column}.sessions-panel.ops-tab-panel,.workspace-browser-panel.ops-tab-panel,.cron-panel.ops-tab-panel,.skills-panel.ops-tab-panel{grid-column:auto}.sessions-panel.ops-tab-panel,.cron-panel.ops-tab-panel,.skills-panel.ops-tab-panel{height:calc(100dvh - 284px);min-height:477px;max-height:none}.sessions-panel.ops-tab-panel .panel-body,.cron-panel.ops-tab-panel .panel-body,.skills-panel.ops-tab-panel .panel-body{display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden}.sessions-panel.ops-tab-panel .ops-list,.cron-panel.ops-tab-panel .ops-list,.skills-panel.ops-tab-panel .ops-list{flex:1 1 auto;min-height:0;max-height:none}.cron-panel.ops-tab-panel .ops-list{grid-template-columns:repeat(2,minmax(0,1fr));align-content:start}.skills-panel.ops-tab-panel .ops-list{grid-template-columns:1fr;align-content:start}.skills-panel.ops-tab-panel .ops-category-list{grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch}.workspace-browser-panel.ops-tab-panel .panel-body{height:calc(100dvh - 284px);min-height:477px}.ops-tab-panel>.panel-body{border-top:0}@media (max-width:1080px){.ops-tab-list{grid-template-columns:repeat(2,minmax(0,1fr))}.workspace-browser-panel.ops-tab-panel .panel-body{height:auto;min-height:520px}}@media (max-width:640px){.ops-tab-list{grid-template-columns:1fr}.ops-tab.panel-head{min-height:60px}.cron-panel.ops-tab-panel .ops-list,.skills-panel.ops-tab-panel .ops-list,.skills-panel.ops-tab-panel .ops-category-list{grid-template-columns:1fr}}
     summary.panel-toggle{cursor:pointer;user-select:none;list-style:none}summary.panel-toggle::-webkit-details-marker{display:none}summary.panel-toggle:hover{background:linear-gradient(180deg,rgba(255,255,255,.035),transparent)}.panel-head-side{display:inline-flex;align-items:center;gap:10px}.panel-collapse-arrow{width:14px;height:14px;flex:0 0 auto;color:#fff;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round;transition:transform .15s ease}details[open]>summary .panel-collapse-arrow{transform:rotate(90deg)}details.ops-panel:not([open])>summary.panel-head{border-bottom:0}
     .session-card,.clickable-card{cursor:pointer;transition:border-color .15s ease,background .15s ease,transform .12s ease,box-shadow .15s ease}.session-card:hover,.clickable-card:hover{border-color:var(--agent-border);background:var(--agent-surface);transform:translateY(-1px);box-shadow:0 10px 26px rgba(0,0,0,.28)}.session-card:focus-visible,.clickable-card:focus-visible{outline:1px solid var(--accent);outline-offset:1px}.session-open-icon{width:13px;height:13px;flex:0 0 auto;margin-left:auto;color:var(--text-faint);fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round;transition:color .15s,transform .15s}.session-card:hover .session-open-icon,.clickable-card:hover .session-open-icon{color:var(--accent);transform:translateX(2px)}
+    .mobile-back-btn{display:none;width:38px;height:38px;min-width:38px;padding:0;border-radius:12px;border:1px solid var(--border-subtle);background:rgba(255,255,255,.022);color:var(--text-muted)}.mobile-back-btn svg{width:19px;height:19px;display:block;fill:none;stroke:currentColor;stroke-width:2.25;stroke-linecap:round;stroke-linejoin:round}.mobile-back-btn:hover{color:var(--accent);border-color:var(--agent-border);background:var(--agent-surface);filter:none;transform:none}
+
     .detail-panel{width:min(780px,100%);display:flex;flex-direction:column;max-height:calc(100dvh - 44px)}.detail-body{overflow:auto;padding:16px 18px 18px;display:grid;gap:14px;align-content:start}.detail-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:0}.detail-kv{border:1px solid var(--border-subtle);border-radius:10px;padding:8px 10px;background:rgba(255,255,255,.02);min-width:0}.detail-kv dt{color:var(--text-faint);font-family:var(--mono);font-size:9.5px;letter-spacing:.12em;text-transform:uppercase;margin-bottom:4px}.detail-kv dd{margin:0;color:var(--text-main);font-size:12px;line-height:1.4;word-break:break-word}.detail-kv dd.mono{font-family:var(--mono);font-size:11px;color:var(--text-muted)}.detail-label{color:var(--text-faint);font-family:var(--mono);font-size:10px;letter-spacing:.14em;text-transform:uppercase;margin-bottom:8px}.detail-section{min-width:0}.detail-pre{margin:0;padding:12px 13px;border:1px solid var(--border-subtle);border-radius:12px;background:#070708;color:var(--text-muted);font-family:var(--mono);font-size:11px;line-height:1.55;white-space:pre-wrap;word-break:break-word;max-height:320px;overflow:auto}.detail-summary{margin:0;color:var(--text-muted);font-size:12.5px;line-height:1.5}.detail-tags{display:flex;flex-wrap:wrap;gap:5px}.detail-entries{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:4px;font-family:var(--mono);font-size:11px;color:var(--text-muted)}.detail-entries li{border:1px solid var(--border-subtle);border-radius:8px;padding:5px 9px;background:rgba(255,255,255,.014);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.detail-entries li.is-dir{color:var(--accent)}
     @media (max-width:840px){.detail-grid{grid-template-columns:1fr}}
     .session-panel{width:min(880px,100%);display:flex;flex-direction:column;max-height:calc(100dvh - 44px)}.session-head-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px;color:var(--text-dim);font-family:var(--mono);font-size:10.5px}.session-head-meta span{white-space:nowrap}.session-feed{display:flex;flex-direction:column;gap:10px;flex:1 1 auto;min-height:220px;max-height:52vh;overflow:auto;padding:16px 18px;background:radial-gradient(560px 180px at 50% 0%, var(--agent-surface), transparent 64%),linear-gradient(rgba(255,255,255,.012) 1px, transparent 1px),linear-gradient(90deg, rgba(255,255,255,.012) 1px, transparent 1px),#09090a;background-size:auto,32px 32px,32px 32px,auto;border-top:1px solid var(--border-subtle);border-bottom:1px solid var(--border-subtle)}.session-tool{align-self:stretch;display:flex;align-items:baseline;gap:8px;padding:6px 12px;border:1px dashed rgba(255,255,255,.08);border-radius:10px;background:rgba(255,255,255,.014);color:var(--text-dim);font-family:var(--mono);font-size:10.5px;line-height:1.4}.session-tool b{color:var(--text-muted);font-weight:700;white-space:nowrap}.session-tool span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    .session-composer{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:stretch;padding:14px 18px 4px}.session-composer textarea{min-height:56px;max-height:140px}.session-composer button{height:auto;min-height:56px;padding:0 16px}.session-modal-status{min-height:18px;padding:6px 18px 0;color:var(--warn);font-family:var(--mono);font-size:11px}.btn.danger,button.danger{background:rgba(239,68,68,.10);color:#fecdd3;border:1px solid rgba(239,68,68,.42);font-weight:600}.btn.danger:hover,button.danger:hover{background:rgba(239,68,68,.16);border-color:rgba(239,68,68,.62)}.session-actions-left{margin-right:auto;display:flex;gap:10px}
+    .session-composer{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:stretch;padding:14px 18px 4px}.session-composer textarea{min-height:56px;max-height:140px}.session-composer button{height:auto;min-height:56px;padding:0 16px}.session-modal-status{min-height:18px;padding:6px 18px 0;color:var(--warn);font-family:var(--mono);font-size:11px}.btn.danger,button.danger{background:rgba(239,68,68,.10);color:#fecdd3;border:1px solid rgba(239,68,68,.42);font-weight:600}.btn.danger:hover,button.danger:hover{background:rgba(239,68,68,.16);border-color:rgba(239,68,68,.62)}.session-actions-left{margin-right:auto;display:flex;gap:10px}.settings-section-card{border:1px solid var(--agent-border-soft);border-radius:18px;background:radial-gradient(420px 110px at 0% 0%,var(--agent-surface),transparent 66%),linear-gradient(180deg,rgba(255,255,255,.035),rgba(255,255,255,.014));padding:14px;box-shadow:inset 0 1px 0 rgba(255,255,255,.045)}.settings-section-card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px}.settings-section-card-head strong{display:block;color:var(--text-main);font-size:13px;letter-spacing:.02em}.settings-section-card-head div>span{color:var(--text-dim);font-family:var(--mono);font-size:10px;line-height:1.4}.settings-section-card-head .badge.ok{color:#a7f3d0;border-color:rgba(34,197,94,.35);background:rgba(34,197,94,.08)}.settings-section-card-head .badge.warn{color:#fde68a;border-color:rgba(245,158,11,.35);background:rgba(245,158,11,.08)}.section-toggle-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.settings-single-toggle{width:100%}.section-toggle{position:relative;display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:58px;padding:10px 11px;border:1px solid var(--border-subtle);border-radius:15px;background:rgba(255,255,255,.02);cursor:pointer;transition:border-color .15s,background .15s,box-shadow .15s,transform .15s}.section-toggle:hover{border-color:var(--agent-border);background:var(--agent-surface);box-shadow:0 10px 24px rgba(0,0,0,.20);transform:translateY(-1px)}.section-toggle-copy{display:grid;gap:3px;min-width:0}.section-toggle-copy b{color:var(--text-main);font-size:12.5px}.section-toggle-copy small{color:var(--text-dim);font-family:var(--mono);font-size:9.5px;text-transform:uppercase;letter-spacing:.08em}.section-toggle input{position:absolute;opacity:0;pointer-events:none}.toggle-track{position:relative;flex:0 0 auto;width:44px;height:25px;border-radius:999px;border:1px solid rgba(148,163,184,.25);background:rgba(148,163,184,.12);box-shadow:inset 0 1px 3px rgba(0,0,0,.35);transition:background .15s,border-color .15s,box-shadow .15s}.toggle-track::after{content:"";position:absolute;left:3px;top:3px;width:17px;height:17px;border-radius:50%;background:#94a3b8;box-shadow:0 2px 8px rgba(0,0,0,.35);transition:transform .16s ease,background .16s ease}.section-toggle input:checked+.toggle-track{border-color:var(--accent);background:var(--accent);box-shadow:0 0 0 1px color-mix(in srgb,var(--accent) 58%,transparent),0 0 18px color-mix(in srgb,var(--accent) 46%,transparent),inset 0 1px 3px rgba(255,255,255,.32)}.section-toggle input:checked+.toggle-track::after{transform:translateX(19px);background:#f8fdff;box-shadow:0 2px 10px rgba(0,0,0,.42),0 0 0 1px rgba(255,255,255,.46)}.section-toggle:has(input:checked){border-color:var(--agent-border-soft);background:linear-gradient(180deg,var(--agent-surface),rgba(255,255,255,.018))}.ops-tab[hidden],.ops-tab-panel[hidden],.agent-topbar-link[hidden]{display:none!important}@media (max-width:640px){.section-toggle-grid{grid-template-columns:1fr}}
+
+    .sessions-console-body{padding:0!important;min-height:0}.sessions-chat-layout{display:grid;grid-template-columns:var(--sessions-left,30%) 8px minmax(0,1fr);gap:8px;min-height:0;height:100%;overflow:hidden}.sessions-rail{min-width:0;min-height:0;display:flex;flex-direction:column;border:1px solid var(--border-subtle);border-radius:14px;background:rgba(255,255,255,.012);overflow:hidden}.sessions-rail .ops-summary{grid-template-columns:repeat(3,minmax(0,1fr));padding:10px;border-bottom:1px solid var(--border-subtle)}.sessions-rail .ops-list{display:flex;flex-direction:column;gap:7px;flex:1 1 auto;min-height:0;max-height:none;overflow:auto;padding:10px}.sessions-rail .ops-source{border-top:1px solid var(--border-subtle);padding:9px 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.sessions-rail .session-card{display:grid;gap:6px;padding:9px 10px;border-radius:12px;box-shadow:none}.sessions-rail .session-card:hover{transform:none}.sessions-rail .session-card.active{border-color:var(--agent-border);background:var(--agent-surface-strong);box-shadow:0 0 0 1px var(--agent-border-soft),0 0 18px var(--agent-glow)}.sessions-rail .session-card h3{-webkit-line-clamp:2;font-size:12px}.sessions-rail .session-card .ops-desc{display:none}.session-inline{min-width:0;min-height:0;height:100%;display:flex;flex-direction:column;border:1px solid var(--border-subtle);border-radius:14px;overflow:hidden;background:radial-gradient(520px 180px at 50% 0%,var(--agent-surface),transparent 64%),#070708}.session-inline-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid var(--border-subtle);background:rgba(255,255,255,.018)}.session-inline-head h2{margin:0;font-size:15px;line-height:1.2;color:var(--text-main);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.session-inline .session-feed{flex:1 1 auto;min-height:0;max-height:none;height:auto;padding:16px 18px}.session-inline .session-composer{border-top:1px solid var(--border-subtle);background:rgba(5,5,7,.64)}.session-inline .settings-actions{border-top:1px solid var(--border-subtle);background:rgba(5,5,7,.72)}.session-inline:not(.open) .session-composer,.session-inline:not(.open) .session-inline-actions{display:none}.session-inline .msg{max-width:min(860px,92%)}.session-inline .user{align-self:flex-end}.session-inline .bot{align-self:flex-start}@media (max-width:900px){.sessions-chat-layout{grid-template-columns:1fr}.sessions-resize-handle{display:none}.sessions-rail{max-height:260px}.session-inline{min-height:460px}}
+
+    @media (max-width:900px){
+      .mobile-back-btn{display:inline-grid;place-items:center;flex:0 0 auto}
+      .workspace-browser-panel.ops-tab-panel .panel-body{height:calc(100dvh - 166px);min-height:0;overflow:hidden}
+      .workspace-browser-layout{grid-template-columns:1fr;min-height:0;height:100%;overflow:hidden}
+      .workspace-file-pane{min-height:0;height:100%;overflow:hidden}
+      .workspace-file-list{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
+      .workspace-resize-handle{display:none}
+      #workspaceExpandPreview{display:none!important}
+      .workspace-toolbar{grid-template-columns:1fr}
+      .workspace-file-head-row{grid-template-columns:minmax(0,1fr) auto;align-items:start}
+      .workspace-nav-group{justify-content:flex-end}
+      .workspace-search{width:100%;flex-wrap:wrap}
+      .workspace-search input{width:min(100%,320px)}
+      .workspace-crumbs{width:100%;margin-top:0;padding:2px 0}
+      .workspace-preview{position:fixed;inset:0;z-index:135;border-radius:0;border:0;background:var(--bg-base);transform:translateX(100%);visibility:hidden;pointer-events:none;transition:transform .22s cubic-bezier(.2,.8,.2,1),visibility 0s linear .22s;overflow-y:auto;overscroll-behavior:contain;padding:0 12px max(12px,env(safe-area-inset-bottom,0px));height:auto;min-height:100dvh}
+      .workspace-browser-layout.previewing .workspace-preview{transform:translateX(0);visibility:visible;pointer-events:auto;transition:transform .22s cubic-bezier(.2,.8,.2,1),visibility 0s}
+      .workspace-browser-layout.previewing .workspace-file-pane{display:none}
+      .workspace-browser-layout.previewing{min-height:0}
+      .workspace-preview-head{position:sticky;top:0;z-index:2;margin:0 -12px 8px;padding:max(12px,env(safe-area-inset-top,0px)) 12px 10px;background:var(--bg-base);align-items:flex-start}
+      .workspace-preview-title p{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;word-break:normal;max-width:100%}
+      .workspace-preview-body{overflow:visible;min-height:calc(100dvh - 110px);padding:8px 0 12px}
+      .workspace-preview-body pre,.workspace-md-preview{min-height:calc(100dvh - 130px)}
+      .workspace-preview-body .html-preview-frame{min-height:calc(100dvh - 130px)}
+      .workspace-source-footer{display:none}
+      .sessions-panel.ops-tab-panel{height:calc(100dvh - 166px);min-height:0;max-height:none}
+      .sessions-panel.ops-tab-panel .panel-body{height:100%;min-height:0;overflow:hidden}
+      .sessions-chat-layout{grid-template-columns:1fr;min-height:0;height:100%;overflow:hidden}
+      .sessions-resize-handle{display:none}
+      .sessions-rail{max-height:none;min-height:0;height:100%;overflow:hidden}
+      .sessions-rail .ops-list{flex:1 1 auto;min-height:0;overflow:auto;max-height:none;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
+      .session-inline{position:fixed;inset:0;z-index:136;border-radius:0;border:0;background:var(--bg-base);transform:translateX(100%);visibility:hidden;pointer-events:none;transition:transform .22s cubic-bezier(.2,.8,.2,1),visibility 0s linear .22s;overflow:hidden;overscroll-behavior:contain;height:100dvh;max-height:100dvh;min-height:100dvh;padding-bottom:max(8px,env(safe-area-inset-bottom,0px))}
+      .session-inline.mobile-previewing{transform:translateX(0);visibility:visible;pointer-events:auto;transition:transform .22s cubic-bezier(.2,.8,.2,1),visibility 0s}
+      .sessions-chat-layout.previewing .sessions-rail{display:none}
+      .session-inline-head{position:relative;z-index:2;flex:0 0 auto;padding:max(12px,env(safe-area-inset-top,0px)) 12px 10px;background:var(--bg-base);align-items:flex-start}
+      .session-inline-head h2{white-space:nowrap;text-overflow:ellipsis;overflow:hidden;font-size:14px}
+      .session-head-meta{max-height:52px;overflow:auto}
+      .session-inline .session-feed{flex:1 1 auto;min-height:0;max-height:none;height:auto;overflow:auto;padding:12px;overscroll-behavior:contain}
+      .session-composer{flex:0 0 auto;grid-template-columns:1fr;padding:8px 12px 4px}
+      .session-composer textarea{min-height:54px;max-height:96px}
+      .session-composer button{min-height:44px}
+      .session-modal-status{flex:0 0 auto;padding:4px 12px 0}.session-inline .settings-actions{position:static;flex:0 0 auto;flex-wrap:wrap;padding:8px 12px 10px}
+      body.preview-open{overflow:hidden}
+    }
+
     @media (max-width:1080px){.dashboard-grid,.ops-grid{grid-template-columns:1fr}.hero{grid-template-columns:1fr}.feed{height:auto;max-height:none}.input-row{grid-template-columns:1fr}.control-row{grid-template-columns:1fr}}
-    @media (max-width:840px){.app-shell{padding-top:calc(env(safe-area-inset-top,0px) + 5px)}.app-shell::before{content:"";position:fixed;left:0;right:0;top:0;height:calc(env(safe-area-inset-top,0px) + 5px);background:var(--bg-base);border-bottom:1px solid var(--border-subtle);z-index:120;pointer-events:none}.agent-topbar{top:calc(env(safe-area-inset-top,0px) + 5px);height:44px}.agent-topbar-brand{padding:0 12px;font-size:10px}.agent-topbar-meta{display:flex;padding:0 10px;font-size:10px}.agent-topbar-link{padding:0 13px;font-size:12px}.anchor-target{scroll-margin-top:68px}.settings-head .iconbtn{min-width:44px;min-height:44px}.content{padding:18px max(14px,env(safe-area-inset-right,0px)) max(30px,env(safe-area-inset-bottom,0px)) max(14px,env(safe-area-inset-left,0px))}.settings-modal{padding:max(22px,env(safe-area-inset-top,0px)) max(14px,env(safe-area-inset-right,0px)) max(22px,env(safe-area-inset-bottom,0px)) max(14px,env(safe-area-inset-left,0px));align-items:flex-start}.settings-panel{max-height:calc(100dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px) - 44px);overflow:auto}.settings-grid,.settings-env{grid-template-columns:1fr}.settings-actions{position:sticky;bottom:0;flex-wrap:wrap}.settings-actions button{min-height:44px}.hero h1{font-size:52px}.hero-panel .mini-metrics{display:none}}
+    @media (max-width:840px){.app-shell{padding-top:calc(env(safe-area-inset-top,0px) + 5px)}.app-shell::before{content:"";position:fixed;left:0;right:0;top:0;height:calc(env(safe-area-inset-top,0px) + 5px);background:var(--bg-base);border-bottom:1px solid var(--border-subtle);z-index:120;pointer-events:none}.agent-topbar{top:calc(env(safe-area-inset-top,0px) + 5px);height:44px}.agent-topbar-brand{padding:0 10px;border-right:0}.agent-topbar-brand span:not(.agent-topbar-brand-dot){display:none}.agent-topbar-meta{display:flex;padding:0 8px;font-size:10px}.agent-topbar-link{padding:0 13px;font-size:12px}.anchor-target{scroll-margin-top:68px}.settings-head .iconbtn{min-width:44px;min-height:44px}.content{padding:18px max(14px,env(safe-area-inset-right,0px)) max(30px,env(safe-area-inset-bottom,0px)) max(14px,env(safe-area-inset-left,0px))}.settings-modal{padding:max(22px,env(safe-area-inset-top,0px)) max(14px,env(safe-area-inset-right,0px)) max(22px,env(safe-area-inset-bottom,0px)) max(14px,env(safe-area-inset-left,0px));align-items:flex-start}.settings-panel{max-height:calc(100dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px) - 44px);overflow:auto}.settings-grid,.settings-env{grid-template-columns:1fr}.settings-actions{position:sticky;bottom:0;flex-wrap:wrap}.settings-actions button{min-height:44px}.hero h1{font-size:52px}.hero-panel .mini-metrics{display:none}}
+    @media (max-width:560px){.hero-profile-select-wrap select{font-size:11px}}
   </style>
 </head>
 <body>
@@ -1511,13 +1714,12 @@ HTML = r"""<!doctype html>
     <header class="agent-topbar" aria-label="Agent Console sections">
       <div class="agent-topbar-brand"><span class="agent-topbar-brand-dot" aria-hidden="true"></span><span>Agent Console</span></div>
       <nav class="agent-topbar-scroll" aria-label="Major Agent Console sections">
-        <a class="agent-topbar-link" href="#overview">Overview</a>
         <a class="agent-topbar-link" href="#agent-card">Agent</a>
         <a class="agent-topbar-link" href="#mission-control">Mission Control</a>
-        <a class="agent-topbar-link" href="#workspace-files">Workspace Files</a>
-        <a class="agent-topbar-link" href="#sessions">Sessions</a>
-        <a class="agent-topbar-link" href="#cron-jobs">Cron Jobs</a>
-        <a class="agent-topbar-link" href="#skills">Skills</a>
+        <a class="agent-topbar-link" href="#sessions" data-ops-nav="sessions">Sessions</a>
+        <a class="agent-topbar-link" href="#workspace-files" data-ops-nav="workspace-files">Workspace Files</a>
+        <a class="agent-topbar-link" href="#cron-jobs" data-ops-nav="cron-jobs">Cron Jobs</a>
+        <a class="agent-topbar-link" href="#skills" data-ops-nav="skills">Skills</a>
       </nav>
       <time class="agent-topbar-meta" id="agentTopbarTime" aria-label="Current time">--:--</time>
     </header>
@@ -1532,19 +1734,19 @@ HTML = r"""<!doctype html>
               <div class="badges">
                 <span class="badge ok">Hermes gateway</span>
                 <span class="badge accent">ElevenLabs ready</span>
+                <span id="missionMetaBadge" class="badge warn">missions disabled</span>
                 <span class="badge info">single agent</span>
-                <span class="badge warn">prototype</span>
               </div>
             </div>
-            <aside class="hero-panel" aria-label="Agent Console telemetry summary">
-              <div class="mini-metrics">
-                <div class="metric">mode<b>Hermes gateway</b></div>
-                <div class="metric">voice<b class="voiceMetaValue">checking</b></div>
-                <div class="metric">mission<b>read-only Claude</b></div>
-                <div class="metric">scope<b>one Hermes agent</b></div>
+            <aside class="hero-panel" aria-label="Agent Console controls">
+              <div class="slider-wrap hero-profile-picker" aria-label="Agent profile selector">
+                <div class="slider-label"><span>AGENTS</span></div>
+                <div class="hero-profile-select-wrap">
+                  <select id="heroProfileSelect" aria-label="Select Hermes agent profile"></select>
+                </div>
               </div>
               <div class="slider-wrap personality-wrap">
-                <div class="slider-label"><span>PERSONALITY</span><strong id="personalityValue">Normal</strong></div>
+                <div class="slider-label"><span>PERSONALITY</span></div>
                 <input id="personality" type="hidden" value="0" />
                 <div class="personality-toggle" role="radiogroup" aria-label="Personality mode">
                   <button type="button" class="personality-option active" role="radio" aria-checked="true" data-personality-value="0" data-personality-label="Normal" title="Normal: the agent's own personality at its usual, understated level.">Normal</button>
@@ -1646,7 +1848,7 @@ HTML = r"""<!doctype html>
                 <div class="input-row">
                   <textarea id="prompt" placeholder="Give the selected agent a message or a mission brief. Press Enter to chat. Shift+Enter for a new line."></textarea>
                   <button id="chatBtn" type="button">CHAT</button>
-                  <button id="missionBtn" type="button">SEND AGENT — DO THE WORK</button>
+                  <button id="missionBtn" type="button"><span>SEND AGENT TO WORK</span><small>Background Claude Code</small></button>
                 </div>
                 <div class="status" id="status"></div>
               </div>
@@ -1656,18 +1858,75 @@ HTML = r"""<!doctype html>
             </section>
           </section>
 
-          <section class="ops-grid" aria-label="Selected agent operations">
-            <details class="panel ops-panel workspace-browser-panel anchor-target" id="workspace-files" aria-label="Selected agent workspace files" open>
-              <summary class="panel-head panel-toggle">
+          <section class="ops-tabs anchor-target" id="agent-ops" aria-label="Selected agent operations">
+            <div class="ops-tab-list" role="tablist" aria-label="Agent Console operations sections">
+              <button class="panel-head ops-tab active" type="button" role="tab" aria-selected="true" aria-controls="sessions" data-ops-tab="sessions">
+                <div class="panel-title">
+                  <div class="panel-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5.5 6.5h13"/><path d="M5.5 12h13"/><path d="M5.5 17.5h8"/><circle cx="3.2" cy="6.5" r=".8"/><circle cx="3.2" cy="12" r=".8"/><circle cx="3.2" cy="17.5" r=".8"/></svg></div>
+                  <div><h2>Sessions</h2><p id="sessionsSubtitle">Selected profile only</p></div>
+                </div>
+                <span id="sessionsBadge" class="badge info">loading</span>
+              </button>
+              <button class="panel-head ops-tab" type="button" role="tab" aria-selected="false" aria-controls="workspace-files" data-ops-tab="workspace-files">
                 <div class="panel-title">
                   <div class="panel-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3.5 6.5h6l2 2h9v9a2 2 0 0 1-2 2h-15v-13Z"/><path d="M3.5 6.5V5a2 2 0 0 1 2-2h4.2l1.8 2h4"/><path d="M8 13h8"/><path d="M8 16h5"/></svg></div>
                   <div><h2>Workspace Files</h2><p id="workspaceSubtitle">Selected profile workspace</p></div>
                 </div>
-                <span class="panel-head-side">
-                  <span id="workspaceBadge" class="badge info">loading</span>
-                  <svg class="panel-collapse-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
-                </span>
-              </summary>
+                <span id="workspaceBadge" class="badge info">loading</span>
+              </button>
+              <button class="panel-head ops-tab" type="button" role="tab" aria-selected="false" aria-controls="cron-jobs" data-ops-tab="cron-jobs">
+                <div class="panel-title">
+                  <div class="panel-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.25"/><path d="M12 7.5v5l3.2 2"/><path d="M8.3 2.8 5.6 5.1"/><path d="M15.7 2.8l2.7 2.3"/></svg></div>
+                  <div><h2>Cron Jobs</h2><p id="cronSubtitle">Selected profile only</p></div>
+                </div>
+                <span id="cronBadge" class="badge info">loading</span>
+              </button>
+              <button class="panel-head ops-tab" type="button" role="tab" aria-selected="false" aria-controls="skills" data-ops-tab="skills">
+                <div class="panel-title">
+                  <div class="panel-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6.5 4.5h8.7a2.3 2.3 0 0 1 2.3 2.3v12.7H8.8a2.3 2.3 0 0 1-2.3-2.3V4.5Z"/><path d="M6.5 4.5a2.3 2.3 0 0 0-2.3 2.3v10.4a2.3 2.3 0 0 0 2.3 2.3h2.3"/><path d="M9.7 8.6h4.8"/><path d="M9.7 12h4.8"/><path d="M9.7 15.4h2.7"/></svg></div>
+                  <div><h2>Skills</h2><p id="skillsSubtitle">Selected profile only</p></div>
+                </div>
+                <span id="skillsBadge" class="badge info">loading</span>
+              </button>
+            </div>
+            <div class="ops-tab-content">
+              <section class="panel ops-panel sessions-panel ops-tab-panel active anchor-target" id="sessions" aria-label="Selected agent sessions" data-ops-panel="sessions">
+              <div class="panel-body sessions-console-body">
+                <div class="sessions-chat-layout" aria-label="Session browser and transcript">
+                  <aside class="sessions-rail" aria-label="Session list">
+                    <div id="sessionsSummary" class="ops-summary" aria-label="Sessions summary"></div>
+                    <div id="sessionsList" class="ops-list sessions-list"></div>
+                    <div id="sessionsSource" class="ops-source"></div>
+                  </aside>
+                  <div class="sessions-resize-handle workspace-resize-handle" id="sessionsResizeHandle" role="separator" aria-orientation="vertical" aria-label="Resize session list" tabindex="0"><span class="grip"></span></div>
+                  <section id="sessionModal" class="session-inline" aria-label="Selected session transcript" aria-live="polite">
+                    <div class="session-inline-head">
+                      <button id="sessionBackBtn" class="mobile-back-btn" type="button" aria-label="Back to sessions">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>
+                      </button>
+                      <div style="min-width:0">
+                        <h2 id="sessionModalTitle">Select a session</h2>
+                        <div id="sessionModalMeta" class="session-head-meta"></div>
+                      </div>
+                      <button id="sessionModalClose" class="iconbtn" type="button" aria-label="Clear selected session">×</button>
+                    </div>
+                    <div id="sessionFeed" class="session-feed"><div class="ops-empty">Pick a session on the left to read its transcript here.</div></div>
+                    <div class="session-composer">
+                      <textarea id="sessionPrompt" placeholder="Continue this session. Press Enter to send. Shift+Enter for a new line."></textarea>
+                      <button id="sessionSendBtn" type="button">CONTINUE</button>
+                    </div>
+                    <div id="sessionModalStatus" class="session-modal-status"></div>
+                    <div class="settings-actions session-inline-actions">
+                      <div class="session-actions-left">
+                        <button id="sessionDeleteBtn" class="danger" type="button">Delete session</button>
+                      </div>
+                      <button id="sessionCloseBtn" class="secondary" type="button">Clear</button>
+                    </div>
+                  </section>
+                </div>
+              </div>
+              </section>
+              <section class="panel ops-panel workspace-browser-panel ops-tab-panel anchor-target" id="workspace-files" aria-label="Selected agent workspace files" data-ops-panel="workspace-files">
               <div class="panel-body">
                 <div class="workspace-toolbar" aria-label="Workspace location and search">
                   <div id="workspaceCrumbs" class="workspace-crumbs" aria-label="Workspace breadcrumbs"></div>
@@ -1703,6 +1962,9 @@ HTML = r"""<!doctype html>
                   <div class="workspace-resize-handle" id="workspaceResizeHandle" role="separator" aria-orientation="vertical" aria-label="Resize workspace file list" tabindex="0"><span class="grip"></span></div>
                   <aside class="workspace-preview" aria-label="Workspace file preview">
                     <div class="workspace-preview-head">
+                      <button id="workspacePreviewBack" class="mobile-back-btn" type="button" aria-label="Back to files">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>
+                      </button>
                       <div class="workspace-preview-title">
                         <h3 id="workspacePreviewTitle">Select a file</h3>
                         <p id="workspacePreviewMeta">Open folders on the left. Safe files preview here.</p>
@@ -1725,7 +1987,22 @@ HTML = r"""<!doctype html>
                 </div>
                 <div id="workspaceSource" class="ops-source workspace-source-footer"></div>
               </div>
-            </details>
+              </section>
+              <section class="panel ops-panel cron-panel ops-tab-panel anchor-target" id="cron-jobs" aria-label="Selected agent cron jobs" data-ops-panel="cron-jobs">
+              <div class="panel-body">
+                <div id="cronSummary" class="ops-summary" aria-label="Cron summary"></div>
+                <div id="cronList" class="ops-list"></div>
+                <div id="cronSource" class="ops-source"></div>
+              </div>
+              </section>
+              <section class="panel ops-panel skills-panel ops-tab-panel anchor-target" id="skills" aria-label="Selected agent skills" data-ops-panel="skills">
+              <div class="panel-body">
+                <div id="skillsSummary" class="ops-summary" aria-label="Skills summary"></div>
+                <div id="skillsList" class="ops-list"></div>
+                <div id="skillsSource" class="ops-source"></div>
+              </div>
+              </section>
+            </div>
             <div id="workspacePreviewModal" class="settings-modal workspace-modal" hidden>
               <div class="settings-panel workspace-modal-shell" role="dialog" aria-modal="true" aria-labelledby="workspaceModalTitle">
                 <div class="settings-head workspace-modal-head">
@@ -1739,53 +2016,6 @@ HTML = r"""<!doctype html>
               </div>
             </div>
 
-            <details class="panel ops-panel sessions-panel anchor-target" id="sessions" aria-label="Selected agent sessions">
-              <summary class="panel-head panel-toggle">
-                <div class="panel-title">
-                  <div class="panel-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5.5 6.5h13"/><path d="M5.5 12h13"/><path d="M5.5 17.5h8"/><circle cx="3.2" cy="6.5" r=".8"/><circle cx="3.2" cy="12" r=".8"/><circle cx="3.2" cy="17.5" r=".8"/></svg></div>
-                  <div><h2>Sessions</h2><p id="sessionsSubtitle">Selected profile only</p></div>
-                </div>
-                <span class="panel-head-side">
-                  <span id="sessionsBadge" class="badge info">loading</span>
-                  <svg class="panel-collapse-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
-                </span>
-              </summary>
-              <div class="panel-body">
-                <div id="sessionsSummary" class="ops-summary" aria-label="Sessions summary"></div>
-                <div id="sessionsList" class="ops-list"></div>
-                <div id="sessionsSource" class="ops-source"></div>
-              </div>
-            </details>
-
-            <section class="panel ops-panel cron-panel anchor-target" id="cron-jobs" aria-label="Selected agent cron jobs">
-              <div class="panel-head">
-                <div class="panel-title">
-                  <div class="panel-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.25"/><path d="M12 7.5v5l3.2 2"/><path d="M8.3 2.8 5.6 5.1"/><path d="M15.7 2.8l2.7 2.3"/></svg></div>
-                  <div><h2>Cron Jobs</h2><p id="cronSubtitle">Selected profile only</p></div>
-                </div>
-                <span id="cronBadge" class="badge info">loading</span>
-              </div>
-              <div class="panel-body">
-                <div id="cronSummary" class="ops-summary" aria-label="Cron summary"></div>
-                <div id="cronList" class="ops-list"></div>
-                <div id="cronSource" class="ops-source"></div>
-              </div>
-            </section>
-
-            <section class="panel ops-panel skills-panel anchor-target" id="skills" aria-label="Selected agent skills">
-              <div class="panel-head">
-                <div class="panel-title">
-                  <div class="panel-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6.5 4.5h8.7a2.3 2.3 0 0 1 2.3 2.3v12.7H8.8a2.3 2.3 0 0 1-2.3-2.3V4.5Z"/><path d="M6.5 4.5a2.3 2.3 0 0 0-2.3 2.3v10.4a2.3 2.3 0 0 0 2.3 2.3h2.3"/><path d="M9.7 8.6h4.8"/><path d="M9.7 12h4.8"/><path d="M9.7 15.4h2.7"/></svg></div>
-                  <div><h2>Skills</h2><p id="skillsSubtitle">Selected profile only</p></div>
-                </div>
-                <span id="skillsBadge" class="badge info">loading</span>
-              </div>
-              <div class="panel-body">
-                <div id="skillsSummary" class="ops-summary" aria-label="Skills summary"></div>
-                <div id="skillsList" class="ops-list"></div>
-                <div id="skillsSource" class="ops-source"></div>
-              </div>
-            </section>
           </section>
         </div>
       </section>
@@ -1820,6 +2050,21 @@ HTML = r"""<!doctype html>
           <div class="settings-summary-row"><span>Port</span><b id="settingsApiPort">loading</b></div>
           <div class="settings-summary-row"><span>Model</span><b id="settingsModel">loading</b></div>
         </div>
+        <div id="settingsEnv" class="settings-env" aria-label="Profile environment keys"></div>
+        <div class="settings-section-card settings-missions-card" aria-label="Mission feature settings">
+          <div class="settings-section-card-head">
+            <div>
+              <strong>Missions</strong>
+              <span>Enable or disable delegated mission work for this selected agent.</span>
+            </div>
+            <span id="settingsMissionsStatus" class="badge warn">disabled</span>
+          </div>
+          <label class="section-toggle settings-single-toggle" for="settingsMissionsToggle">
+            <span class="section-toggle-copy"><b>Mission Mode</b><small>writes AGENT_CONSOLE_MISSIONS_ENABLED</small></span>
+            <input id="settingsMissionsToggle" class="section-toggle-input" type="checkbox" />
+            <span class="toggle-track" aria-hidden="true"></span>
+          </label>
+        </div>
         <div class="settings-agent-card" aria-label="Agent name and color settings">
           <div class="settings-agent-card-head">
             <strong>Agent Theme</strong>
@@ -1839,40 +2084,73 @@ HTML = r"""<!doctype html>
             </div>
           </div>
         </div>
-        <div id="settingsEnv" class="settings-env" aria-label="Profile environment keys"></div>
+        <div class="settings-agent-card settings-secret-card" aria-label="ElevenLabs voice settings">
+          <div class="settings-agent-card-head">
+            <strong>ElevenLabs Voice</strong>
+            <span>encrypts ELEVENLABS_API_KEY + writes ELEVENLABS_VOICE_ID</span>
+          </div>
+          <div class="settings-secret-status" id="settingsElevenStatus" aria-live="polite">
+            <span class="badge missing">checking voice config</span>
+          </div>
+          <div class="settings-field">
+            <label for="settingsElevenApiKeyInput">ElevenLabs API key</label>
+            <div class="settings-secret-row">
+              <input id="settingsElevenApiKeyInput" type="password" spellcheck="false" autocomplete="off" placeholder="Paste a new API key, or press Show to reveal the stored key." />
+              <button id="settingsElevenKeyToggle" class="secondary" type="button">Show</button>
+              <button id="settingsElevenKeyCopy" class="iconbtn secret-icon-btn" type="button" aria-label="Copy ElevenLabs API key" title="Copy API key">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="9" y="9" width="12" height="12" rx="2"></rect>
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div class="settings-field">
+            <label for="settingsElevenVoiceIdInput">Voice ID</label>
+            <input id="settingsElevenVoiceIdInput" type="text" spellcheck="false" autocomplete="off" placeholder="ElevenLabs voice_id" />
+          </div>
+          <p class="settings-secret-note">The API key is encrypted at rest in the selected profile .env. Use Show to reveal the decrypted key in this browser session for verification or copying.</p>
+        </div>
+        <div class="settings-section-card" aria-label="Visible operations sections">
+          <div class="settings-section-card-head">
+            <div>
+              <strong>Visible Sections</strong>
+              <span>Choose which operation tabs show in the console.</span>
+            </div>
+          </div>
+          <div class="section-toggle-grid">
+            <label class="section-toggle" for="sectionToggleSessions">
+              <span class="section-toggle-copy"><b>Sessions</b><small>conversation history</small></span>
+              <input id="sectionToggleSessions" class="section-toggle-input" type="checkbox" data-section-toggle="sessions" checked />
+              <span class="toggle-track" aria-hidden="true"></span>
+            </label>
+            <label class="section-toggle" for="sectionToggleWorkspace">
+              <span class="section-toggle-copy"><b>Workspace Files</b><small>file browser</small></span>
+              <input id="sectionToggleWorkspace" class="section-toggle-input" type="checkbox" data-section-toggle="workspace-files" checked />
+              <span class="toggle-track" aria-hidden="true"></span>
+            </label>
+            <label class="section-toggle" for="sectionToggleCron">
+              <span class="section-toggle-copy"><b>Cron Jobs</b><small>scheduled work</small></span>
+              <input id="sectionToggleCron" class="section-toggle-input" type="checkbox" data-section-toggle="cron-jobs" checked />
+              <span class="toggle-track" aria-hidden="true"></span>
+            </label>
+            <label class="section-toggle" for="sectionToggleSkills">
+              <span class="section-toggle-copy"><b>Skills</b><small>capability library</small></span>
+              <input id="sectionToggleSkills" class="section-toggle-input" type="checkbox" data-section-toggle="skills" checked />
+              <span class="toggle-track" aria-hidden="true"></span>
+            </label>
+          </div>
+        </div>
         <div id="settingsStatus" class="modal-status"></div>
       </div>
       <div class="settings-actions">
         <button id="settingsCancel" class="secondary" type="button">Cancel</button>
-        <button id="settingsReload" class="secondary" type="button">Load preview</button>
-        <button id="settingsSave" type="button">Use this agent</button>
+        <button id="settingsReload" class="secondary" type="button">Save</button>
+        <button id="settingsSave" type="button">Use This Agent</button>
       </div>
     </div>
   </div>
 
-  <div id="sessionModal" class="settings-modal session-modal" role="dialog" aria-modal="true" aria-labelledby="sessionModalTitle">
-    <div class="settings-panel session-panel">
-      <div class="settings-head">
-        <div style="min-width:0">
-          <h2 id="sessionModalTitle">Session</h2>
-          <div id="sessionModalMeta" class="session-head-meta"></div>
-        </div>
-        <button id="sessionModalClose" class="iconbtn" type="button" aria-label="Close session">×</button>
-      </div>
-      <div id="sessionFeed" class="session-feed" aria-live="polite"></div>
-      <div class="session-composer">
-        <textarea id="sessionPrompt" placeholder="Continue this session. Press Enter to send. Shift+Enter for a new line."></textarea>
-        <button id="sessionSendBtn" type="button">CONTINUE</button>
-      </div>
-      <div id="sessionModalStatus" class="session-modal-status"></div>
-      <div class="settings-actions">
-        <div class="session-actions-left">
-          <button id="sessionDeleteBtn" class="danger" type="button">Delete session</button>
-        </div>
-        <button id="sessionCloseBtn" class="secondary" type="button">Close</button>
-      </div>
-    </div>
-  </div>
   <div id="detailModal" class="settings-modal detail-modal" role="dialog" aria-modal="true" aria-labelledby="detailModalTitle">
     <div class="settings-panel detail-panel">
       <div class="settings-head">
@@ -1925,14 +2203,23 @@ HTML = r"""<!doctype html>
     const settingsCancel = document.getElementById('settingsCancel');
     const settingsReload = document.getElementById('settingsReload');
     const settingsSave = document.getElementById('settingsSave');
+    const heroProfileSelect = document.getElementById('heroProfileSelect');
+    const missionMetaBadge = document.getElementById('missionMetaBadge');
     const profileSelect = document.getElementById('profileSelect');
     const profileUrlInput = document.getElementById('profileUrlInput');
     const settingsStatus = document.getElementById('settingsStatus');
     const settingsEnv = document.getElementById('settingsEnv');
+    const settingsMissionsToggle = document.getElementById('settingsMissionsToggle');
+    const settingsMissionsStatus = document.getElementById('settingsMissionsStatus');
     const settingsAgentName = document.getElementById('settingsAgentName');
     const settingsAgentNameInput = document.getElementById('settingsAgentNameInput');
     const settingsAgentColourPicker = document.getElementById('settingsAgentColourPicker');
     const settingsAgentColourText = document.getElementById('settingsAgentColourText');
+    const settingsElevenApiKeyInput = document.getElementById('settingsElevenApiKeyInput');
+    const settingsElevenKeyToggle = document.getElementById('settingsElevenKeyToggle');
+    const settingsElevenKeyCopy = document.getElementById('settingsElevenKeyCopy');
+    const settingsElevenVoiceIdInput = document.getElementById('settingsElevenVoiceIdInput');
+    const settingsElevenStatus = document.getElementById('settingsElevenStatus');
     const settingsProfileSlug = document.getElementById('settingsProfileSlug');
     const settingsEnvPath = document.getElementById('settingsEnvPath');
     const settingsApiUrl = document.getElementById('settingsApiUrl');
@@ -1964,6 +2251,8 @@ HTML = r"""<!doctype html>
     const workspaceClearBtn = document.getElementById('workspaceClearBtn');
     const workspaceBrowserLayout = document.getElementById('workspaceBrowserLayout');
     const workspaceResizeHandle = document.getElementById('workspaceResizeHandle');
+    const sessionsChatLayout = document.querySelector('.sessions-chat-layout');
+    const sessionsResizeHandle = document.getElementById('sessionsResizeHandle');
     const workspaceList = document.getElementById('workspaceList');
     const workspacePreviewTitle = document.getElementById('workspacePreviewTitle');
     const workspacePreviewMeta = document.getElementById('workspacePreviewMeta');
@@ -1972,6 +2261,7 @@ HTML = r"""<!doctype html>
     const workspaceViewToggle = document.getElementById('workspaceViewToggle');
     const workspaceCopyPreviewPath = document.getElementById('workspaceCopyPreviewPath');
     const workspaceExpandPreview = document.getElementById('workspaceExpandPreview');
+    const workspacePreviewBack = document.getElementById('workspacePreviewBack');
     const workspacePreviewModal = document.getElementById('workspacePreviewModal');
     const agentSidebarFoot = document.getElementById('agentSidebarFoot');
     const workspaceModalTitle = document.getElementById('workspaceModalTitle');
@@ -1982,6 +2272,7 @@ HTML = r"""<!doctype html>
     const sessionModalMeta = document.getElementById('sessionModalMeta');
     const sessionModalStatus = document.getElementById('sessionModalStatus');
     const sessionModalClose = document.getElementById('sessionModalClose');
+    const sessionBackBtn = document.getElementById('sessionBackBtn');
     const sessionCloseBtn = document.getElementById('sessionCloseBtn');
     const sessionFeed = document.getElementById('sessionFeed');
     const sessionPrompt = document.getElementById('sessionPrompt');
@@ -1992,6 +2283,100 @@ HTML = r"""<!doctype html>
     const detailModalMeta = document.getElementById('detailModalMeta');
     const detailModalClose = document.getElementById('detailModalClose');
     const detailBody = document.getElementById('detailBody');
+    const opsTabButtons = Array.from(document.querySelectorAll('[data-ops-tab]'));
+    const opsTabPanels = Array.from(document.querySelectorAll('[data-ops-panel]'));
+    const opsNavLinks = Array.from(document.querySelectorAll('[data-ops-nav]'));
+    const sectionToggleInputs = Array.from(document.querySelectorAll('[data-section-toggle]'));
+    const SECTION_VISIBILITY_KEY = 'agentConsole.visibleOpsSections';
+    const DEFAULT_VISIBLE_SECTIONS = ['sessions', 'workspace-files', 'cron-jobs', 'skills'];
+    let visibleOpsSections = [...DEFAULT_VISIBLE_SECTIONS];
+
+    function readVisibleOpsSections() {
+      try {
+        const saved = JSON.parse(localStorage.getItem(SECTION_VISIBILITY_KEY) || 'null');
+        if (Array.isArray(saved)) {
+          const valid = DEFAULT_VISIBLE_SECTIONS.filter((section) => saved.includes(section));
+          return valid.length ? valid : [...DEFAULT_VISIBLE_SECTIONS];
+        }
+      } catch (_) {}
+      return [...DEFAULT_VISIBLE_SECTIONS];
+    }
+
+    function firstVisibleOpsSection() {
+      return visibleOpsSections[0] || 'sessions';
+    }
+
+    function applyOpsSectionVisibility() {
+      visibleOpsSections = readVisibleOpsSections();
+      sectionToggleInputs.forEach((input) => {
+        input.checked = visibleOpsSections.includes(input.dataset.sectionToggle);
+      });
+      opsTabButtons.forEach((button) => {
+        button.hidden = !visibleOpsSections.includes(button.dataset.opsTab);
+      });
+      opsTabPanels.forEach((panel) => {
+        panel.hidden = !visibleOpsSections.includes(panel.dataset.opsPanel);
+      });
+      opsNavLinks.forEach((link) => {
+        const visible = visibleOpsSections.includes(link.dataset.opsNav);
+        link.hidden = !visible;
+        link.setAttribute('aria-hidden', visible ? 'false' : 'true');
+        link.tabIndex = visible ? 0 : -1;
+      });
+      document.querySelector('.ops-tab-list')?.style.setProperty('--ops-tab-count', String(Math.max(1, visibleOpsSections.length)));
+      const active = opsTabPanels.find((panel) => panel.classList.contains('active'))?.dataset.opsPanel;
+      if (!active || !visibleOpsSections.includes(active)) setOpsTab(firstVisibleOpsSection(), false);
+    }
+
+    function persistOpsSectionVisibility(sectionId, enabled) {
+      const next = new Set(visibleOpsSections);
+      if (enabled) next.add(sectionId);
+      else if (next.size > 1) next.delete(sectionId);
+      visibleOpsSections = DEFAULT_VISIBLE_SECTIONS.filter((section) => next.has(section));
+      localStorage.setItem(SECTION_VISIBILITY_KEY, JSON.stringify(visibleOpsSections));
+      applyOpsSectionVisibility();
+    }
+
+    function setOpsTab(sectionId, updateHash = false) {
+      const requested = visibleOpsSections.includes(sectionId) ? sectionId : firstVisibleOpsSection();
+      const target = opsTabPanels.some((panel) => panel.dataset.opsPanel === requested) ? requested : firstVisibleOpsSection();
+      opsTabButtons.forEach((button) => {
+        const active = button.dataset.opsTab === target;
+        button.classList.toggle('active', active);
+        button.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
+      opsNavLinks.forEach((link) => {
+        link.classList.toggle('active', link.dataset.opsNav === target);
+      });
+      opsTabPanels.forEach((panel) => {
+        const active = panel.dataset.opsPanel === target;
+        panel.classList.toggle('active', active);
+      });
+      if (updateHash) history.replaceState(null, '', `#${target}`);
+    }
+
+    opsTabButtons.forEach((button) => {
+      button.addEventListener('click', () => setOpsTab(button.dataset.opsTab, true));
+    });
+    sectionToggleInputs.forEach((input) => {
+      input.addEventListener('change', () => {
+        persistOpsSectionVisibility(input.dataset.sectionToggle, input.checked);
+      });
+    });
+    applyOpsSectionVisibility();
+
+    opsNavLinks.forEach((link) => {
+      link.addEventListener('click', (event) => {
+        event.preventDefault();
+        const sectionId = link.getAttribute('href').slice(1);
+        setOpsTab(sectionId, true);
+        document.getElementById('agent-ops')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    });
+    if (['sessions', 'workspace-files', 'cron-jobs', 'skills'].includes(window.location.hash.slice(1))) {
+      setOpsTab(window.location.hash.slice(1));
+    }
+
 
     const SERVER_DEFAULT_PROFILE_URL = __DEFAULT_PROFILE_URL__;
     const initialProfileParam = new URLSearchParams(window.location.search).get('profileUrl');
@@ -2181,6 +2566,33 @@ HTML = r"""<!doctype html>
     let workspaceViewMode = 'raw';
     let workspaceImageSrc = '';
     let workspaceShownCount = 0;
+    let workspaceSavedScrollY = 0;
+    let sessionSavedScrollY = 0;
+
+    function isMobileDrilldown() {
+      return window.matchMedia('(max-width: 900px)').matches;
+    }
+
+    function setWorkspacePreviewing(on) {
+      const mobile = Boolean(on && isMobileDrilldown());
+      workspaceBrowserLayout.classList.toggle('previewing', mobile);
+      document.body.classList.toggle('preview-open', mobile || sessionModal.classList.contains('mobile-previewing'));
+    }
+
+    function setSessionPromptPlaceholder() {
+      if (!sessionPrompt) return;
+      sessionPrompt.placeholder = isMobileDrilldown()
+        ? 'Write a follow-up message…'
+        : 'Continue this session. Press Enter to send. Shift+Enter for a new line.';
+    }
+
+    function setSessionPreviewing(on) {
+      const mobile = Boolean(on && isMobileDrilldown());
+      sessionModal.classList.toggle('mobile-previewing', mobile);
+      sessionsChatLayout.classList.toggle('previewing', mobile);
+      document.body.classList.toggle('preview-open', mobile || workspaceBrowserLayout.classList.contains('previewing'));
+      setSessionPromptPlaceholder();
+    }
 
     function updateAgentSidebarFoot() {
       if (!agentSidebarFoot) return;
@@ -2270,6 +2682,7 @@ HTML = r"""<!doctype html>
     }
 
     function resetWorkspacePreview() {
+      setWorkspacePreviewing(false);
       workspaceSelected = null;
       workspaceFileData = null;
       workspaceImageSrc = '';
@@ -2331,6 +2744,12 @@ HTML = r"""<!doctype html>
     }
 
     function showWorkspaceLocked(row) {
+      if (isMobileDrilldown()) {
+        workspaceBadge.textContent = 'restricted';
+        workspaceBadge.className = 'badge warn';
+        window.setTimeout(() => { workspaceBadge.textContent = workspaceBadge.dataset.count || workspaceBadge.textContent; workspaceBadge.className = 'badge info'; }, 1200);
+        return;
+      }
       workspaceList.querySelectorAll('.workspace-row').forEach((item) => item.classList.toggle('active', item === row));
       workspacePreviewTitle.textContent = row.querySelector('strong')?.textContent || 'Restricted file';
       workspacePreviewMeta.textContent = 'Restricted by safety policy';
@@ -2364,6 +2783,8 @@ HTML = r"""<!doctype html>
     async function openWorkspaceFile(row) {
       workspaceList.querySelectorAll('.workspace-row').forEach((item) => item.classList.toggle('active', item === row));
       const path = row.dataset.path || '';
+      workspaceSavedScrollY = window.scrollY;
+      setWorkspacePreviewing(true);
       workspaceSelected = path;
       workspacePreviewTitle.textContent = path.split('/').pop() || path;
       workspacePreviewMeta.textContent = workspacePathLabel(path);
@@ -2430,7 +2851,15 @@ HTML = r"""<!doctype html>
       document.body.classList.remove('modal-open');
     }
 
+    function dismissWorkspacePreview() {
+      setWorkspacePreviewing(false);
+      resetWorkspacePreview();
+      workspaceList.querySelectorAll('.workspace-row.active').forEach((row) => row.classList.remove('active'));
+      requestAnimationFrame(() => window.scrollTo({ top: workspaceSavedScrollY, left: 0, behavior: 'instant' }));
+    }
+
     workspaceViewToggle.querySelectorAll('button').forEach((btn) => btn.onclick = () => setWorkspaceViewMode(btn.dataset.mode || 'raw'));
+    workspacePreviewBack.onclick = dismissWorkspacePreview;
     workspaceBackBtn.onclick = () => { if (workspacePath) { workspaceSearch.value = ''; loadWorkspaceView(workspaceParent || '', ''); } };
     workspaceRefreshBtn.onclick = () => loadWorkspaceView(workspacePath, workspaceSearch.value.trim());
     workspaceCopyFolderBtn.onclick = () => copyWorkspacePath(workspacePath, workspaceCopyFolderBtn, 'folder copied');
@@ -2445,16 +2874,16 @@ HTML = r"""<!doctype html>
     });
 
     (function initWorkspaceResize() {
-      const saved = parseFloat(localStorage.getItem('agentConsole.workspaceSplit'));
-      if (Number.isFinite(saved) && saved >= 30 && saved <= 50) {
+      const saved = parseFloat(localStorage.getItem('agentConsole.workspaceSplit.v2'));
+      if (Number.isFinite(saved) && saved >= 25 && saved <= 35) {
         workspaceBrowserLayout.style.setProperty('--workspace-left', `${saved}%`);
       }
       let dragging = false;
       let rect = null;
       const setPct = (pct) => {
-        const next = Math.max(30, Math.min(50, pct));
+        const next = Math.max(25, Math.min(35, pct));
         workspaceBrowserLayout.style.setProperty('--workspace-left', `${next.toFixed(2)}%`);
-        localStorage.setItem('agentConsole.workspaceSplit', next.toFixed(2));
+        localStorage.setItem('agentConsole.workspaceSplit.v2', next.toFixed(2));
       };
       workspaceResizeHandle.addEventListener('pointerdown', (event) => {
         if (window.matchMedia('(max-width: 900px)').matches) return;
@@ -2475,11 +2904,51 @@ HTML = r"""<!doctype html>
       };
       workspaceResizeHandle.addEventListener('pointerup', stop);
       workspaceResizeHandle.addEventListener('pointercancel', stop);
-      workspaceResizeHandle.addEventListener('dblclick', () => { workspaceBrowserLayout.style.removeProperty('--workspace-left'); localStorage.removeItem('agentConsole.workspaceSplit'); });
+      workspaceResizeHandle.addEventListener('dblclick', () => { workspaceBrowserLayout.style.removeProperty('--workspace-left'); localStorage.removeItem('agentConsole.workspaceSplit.v2'); });
       workspaceResizeHandle.addEventListener('keydown', (event) => {
         if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
         event.preventDefault();
         const cur = parseFloat(workspaceBrowserLayout.style.getPropertyValue('--workspace-left')) || 30;
+        setPct(cur + (event.key === 'ArrowRight' ? 1 : -1));
+      });
+    })();
+
+    (function initSessionsResize() {
+      const saved = parseFloat(localStorage.getItem('agentConsole.sessionsSplit.v2'));
+      if (Number.isFinite(saved) && saved >= 25 && saved <= 35) {
+        sessionsChatLayout.style.setProperty('--sessions-left', `${saved}%`);
+      }
+      let dragging = false;
+      let rect = null;
+      const setPct = (pct) => {
+        const next = Math.max(25, Math.min(35, pct));
+        sessionsChatLayout.style.setProperty('--sessions-left', `${next.toFixed(2)}%`);
+        localStorage.setItem('agentConsole.sessionsSplit.v2', next.toFixed(2));
+      };
+      sessionsResizeHandle.addEventListener('pointerdown', (event) => {
+        if (window.matchMedia('(max-width: 900px)').matches) return;
+        dragging = true;
+        rect = sessionsChatLayout.getBoundingClientRect();
+        sessionsResizeHandle.setPointerCapture?.(event.pointerId);
+        document.body.classList.add('workspace-resizing');
+      });
+      sessionsResizeHandle.addEventListener('pointermove', (event) => {
+        if (!dragging || !rect) return;
+        setPct(((event.clientX - rect.left) / rect.width) * 100);
+      });
+      const stop = (event) => {
+        if (!dragging) return;
+        dragging = false;
+        document.body.classList.remove('workspace-resizing');
+        sessionsResizeHandle.releasePointerCapture?.(event.pointerId);
+      };
+      sessionsResizeHandle.addEventListener('pointerup', stop);
+      sessionsResizeHandle.addEventListener('pointercancel', stop);
+      sessionsResizeHandle.addEventListener('dblclick', () => { sessionsChatLayout.style.removeProperty('--sessions-left'); localStorage.removeItem('agentConsole.sessionsSplit.v2'); });
+      sessionsResizeHandle.addEventListener('keydown', (event) => {
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+        event.preventDefault();
+        const cur = parseFloat(sessionsChatLayout.style.getPropertyValue('--sessions-left')) || 32;
         setPct(cur + (event.key === 'ArrowRight' ? 1 : -1));
       });
     })();
@@ -2509,13 +2978,17 @@ HTML = r"""<!doctype html>
         if (cost) counts.push(cost);
         const title = session.title || `Session ${session.shortId || ''}`;
         const displayTitle = truncateText(title, 72);
-        return `<article class="ops-card session-card" data-session-id="${escapeHtml(session.id || '')}" role="button" tabindex="0" aria-label="Open session ${escapeHtml(displayTitle)}" title="Open this session">
+        const isActive = activeSession && activeSession.id === session.id;
+        return `<article class="ops-card session-card${isActive ? ' active' : ''}" data-session-id="${escapeHtml(session.id || '')}" role="button" tabindex="0" aria-label="Open session ${escapeHtml(displayTitle)}" title="Open this session">
           <div class="ops-card-head"><h3 title="${escapeHtml(title)}">${escapeHtml(displayTitle)}</h3>${pill(session.status || 'session', session.status === 'active' ? 'enabled' : 'pending')}</div>
           <div class="ops-meta"><span>${escapeHtml(session.source || 'unknown')}</span><span>${escapeHtml(started)}</span><span>${escapeHtml(ended)}</span><span>#${escapeHtml(session.shortId || '')}</span></div>
           ${session.preview ? `<p class="ops-desc">${escapeHtml(session.preview)}</p>` : ''}
           <div class="ops-meta">${counts.map((x) => `<span>${escapeHtml(x)}</span>`).join('')}${session.model ? `<span>${escapeHtml(session.model)}</span>` : ''}<svg class="session-open-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></div>
         </article>`;
       }).join('');
+      if (!isMobileDrilldown() && (!activeSession || !sessions.some((session) => session.id === activeSession.id))) {
+        openSession(sessions[0].id, { focusComposer: false }).catch(() => {});
+      }
     }
 
     async function loadCronJobs() {
@@ -2677,9 +3150,14 @@ HTML = r"""<!doctype html>
     }
 
     function closeSessionModal() {
+      setSessionPreviewing(false);
       sessionModal.classList.remove('open');
       sessionModal.setAttribute('aria-hidden', 'true');
       activeSession = null;
+      sessionModalTitle.textContent = 'Select a session';
+      sessionModalMeta.innerHTML = '';
+      sessionFeed.innerHTML = '<div class="ops-empty">Pick a session on the left to read its transcript here.</div>';
+      sessionsList.querySelectorAll('.session-card.active').forEach((card) => card.classList.remove('active'));
       resetDeleteConfirm();
       sessionStatusLine('');
     }
@@ -2719,9 +3197,12 @@ HTML = r"""<!doctype html>
       sessionFeed.scrollTop = sessionFeed.scrollHeight;
     }
 
-    async function openSession(sessionId) {
+    async function openSession(sessionId, options = {}) {
       if (!sessionId) return;
       activeSession = { id: sessionId, profileUrl: currentProfileUrl };
+      sessionSavedScrollY = window.scrollY;
+      setSessionPreviewing(true);
+      sessionsList.querySelectorAll('.session-card').forEach((card) => card.classList.toggle('active', card.dataset.sessionId === sessionId));
       sessionModalTitle.textContent = 'Loading session…';
       sessionModalMeta.innerHTML = '';
       sessionFeed.innerHTML = '<div class="ops-empty">Loading transcript...</div>';
@@ -2734,7 +3215,7 @@ HTML = r"""<!doctype html>
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
         renderSessionDetail(data);
-        sessionPrompt.focus();
+        if (options.focusComposer !== false && !isMobileDrilldown()) sessionPrompt.focus();
       } catch (err) {
         sessionModalTitle.textContent = `Session ${sessionId.slice(0, 12)}`;
         sessionFeed.innerHTML = `<div class="ops-empty">Failed to load session: ${escapeHtml(err.message || err)}</div>`;
@@ -2774,7 +3255,7 @@ HTML = r"""<!doctype html>
         sessionBusy = false;
         sessionSendBtn.disabled = false;
         sessionPrompt.disabled = false;
-        sessionPrompt.focus();
+        if (!isMobileDrilldown()) sessionPrompt.focus();
       }
     }
 
@@ -2806,8 +3287,8 @@ HTML = r"""<!doctype html>
     }
 
     sessionModalClose.addEventListener('click', closeSessionModal);
+    sessionBackBtn.addEventListener('click', () => { closeSessionModal(); requestAnimationFrame(() => window.scrollTo({ top: sessionSavedScrollY, left: 0, behavior: 'instant' })); });
     sessionCloseBtn.addEventListener('click', closeSessionModal);
-    sessionModal.addEventListener('click', (event) => { if (event.target === sessionModal) closeSessionModal(); });
     sessionSendBtn.addEventListener('click', sendSessionMessage);
     sessionDeleteBtn.addEventListener('click', deleteActiveSession);
     sessionPrompt.addEventListener('keydown', (ev) => {
@@ -2999,6 +3480,126 @@ HTML = r"""<!doctype html>
       return data;
     }
 
+    async function saveMissionsSettings(profileUrl = currentProfileUrl) {
+      const enabled = !!settingsMissionsToggle?.checked;
+      const res = await fetch('/agent-missions-settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profileUrl, enabled })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    function renderMissionsSettings(config) {
+      const enabled = !!config?.missionsEnabled;
+      if (settingsMissionsToggle) settingsMissionsToggle.checked = enabled;
+      if (settingsMissionsStatus) {
+        settingsMissionsStatus.textContent = enabled ? 'enabled' : 'disabled';
+        settingsMissionsStatus.className = `badge ${enabled ? 'ok' : 'warn'}`;
+      }
+    }
+
+    function setMissionButtonLabel(enabled) {
+      missionBtn.innerHTML = enabled
+        ? '<span>SEND AGENT TO WORK</span><small>Background Claude Code</small>'
+        : '<span>MISSIONS DISABLED</span><small>Enable in Agent Settings</small>';
+    }
+
+    async function saveElevenLabsSettings(profileUrl = currentProfileUrl) {
+      const apiKey = String(settingsElevenApiKeyInput?.value || '').trim();
+      const voiceId = String(settingsElevenVoiceIdInput?.value || '').trim();
+      if (!apiKey && !voiceId) return null;
+      const res = await fetch('/agent-elevenlabs-settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profileUrl, apiKey, voiceId })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      settingsElevenApiKeyInput.value = '';
+      settingsElevenApiKeyInput.type = 'password';
+      settingsElevenKeyToggle.textContent = 'Show';
+      return data;
+    }
+
+    function renderElevenLabsSettings(config) {
+      const env = (config && config.env) || {};
+      const apiMeta = env.ELEVENLABS_API_KEY || {};
+      const encMeta = env.ELEVENLABS_API_KEY_ENC || {};
+      const voiceId = envValue(config, 'ELEVENLABS_VOICE_ID');
+      settingsElevenVoiceIdInput.value = voiceId;
+      const hasKey = !!apiMeta.present;
+      const encrypted = !!encMeta.present || !!apiMeta.encrypted;
+      settingsElevenApiKeyInput.value = '';
+      settingsElevenApiKeyInput.placeholder = hasKey ? 'Configured. Paste a new key to rotate it.' : 'Paste an ElevenLabs API key.';
+      const keyBadge = hasKey ? '<span class="badge locked">API key configured</span>' : '<span class="badge missing">API key missing</span>';
+      const encBadge = encrypted ? '<span class="badge locked">encrypted at rest</span>' : '<span class="badge missing">not encrypted yet</span>';
+      const voiceBadge = voiceId ? '<span class="badge locked">voice id configured</span>' : '<span class="badge missing">voice id missing</span>';
+      settingsElevenStatus.innerHTML = `${keyBadge}${encBadge}${voiceBadge}`;
+    }
+
+    async function copyElevenLabsApiKeyInput() {
+      return (async () => {
+        let value = String(settingsElevenApiKeyInput?.value || '').trim();
+        if (!value) {
+          try {
+            const fetched = await fetchElevenLabsRevealedKey();
+            if (fetched) {
+              settingsElevenApiKeyInput.value = fetched;
+              value = fetched;
+            }
+          } catch (_err) {}
+        }
+        if (!value) {
+          settingsStatus.textContent = 'No API key is stored for this profile yet.';
+          return;
+        }
+        try {
+          await navigator.clipboard.writeText(value);
+          settingsStatus.textContent = 'ElevenLabs API key copied to clipboard.';
+          settingsElevenKeyCopy?.classList.add('copied');
+          window.setTimeout(() => settingsElevenKeyCopy?.classList.remove('copied'), 1400);
+        } catch (err) {
+          settingsElevenApiKeyInput.type = 'text';
+          settingsElevenApiKeyInput.select();
+          settingsStatus.textContent = 'Copy blocked by the browser. The key input is selected.';
+        }
+      })();
+    }
+
+    async function fetchElevenLabsRevealedKey() {
+      try {
+        const res = await fetch(`/voice-config/reveal?${profileQuery()}`);
+        if (!res.ok) return '';
+        const data = await res.json();
+        return data && data.present ? String(data.apiKey || '') : '';
+      } catch (_err) {
+        return '';
+      }
+    }
+
+    function toggleElevenLabsApiKeyVisibility() {
+      return (async () => {
+        const hidden = settingsElevenApiKeyInput.type === 'password';
+        if (hidden && !settingsElevenApiKeyInput.value) {
+          const revealed = await fetchElevenLabsRevealedKey();
+          if (revealed) {
+            settingsElevenApiKeyInput.value = revealed;
+            settingsElevenApiKeyInput.type = 'text';
+            settingsElevenKeyToggle.textContent = 'Hide';
+            settingsStatus.textContent = 'Decrypted API key loaded from profile for this session.';
+            return;
+          }
+          settingsStatus.textContent = 'No API key is stored for this profile yet.';
+          return;
+        }
+        settingsElevenApiKeyInput.type = hidden ? 'text' : 'password';
+        settingsElevenKeyToggle.textContent = hidden ? 'Hide' : 'Show';
+      })();
+    }
+
     function applyAgentConfig(config) {
       currentAgentConfig = config;
       currentProfileUrl = config.profileUrl || currentProfileUrl;
@@ -3036,25 +3637,35 @@ HTML = r"""<!doctype html>
       settingsApiUrl.textContent = config.apiUrl || 'missing';
       settingsApiPort.textContent = config.apiPort || 'missing';
       settingsModel.textContent = config.model || 'missing';
+      renderElevenLabsSettings(config);
+      renderMissionsSettings(config);
       settingsEnv.innerHTML = Object.entries(config.env || {}).map(([key, meta]) => {
         const cls = meta.present ? 'env-pill configured' : 'env-pill';
         const displayValue = meta.present ? (meta.secret ? 'configured' : String(meta.value || 'configured')) : 'missing';
         return `<div class="${cls}"><span>${escapeHtml(key)}</span>${escapeHtml(displayValue)}</div>`;
       }).join('');
       if (profileSelect.options.length) profileSelect.value = currentProfileUrl;
+      if (heroProfileSelect.options.length) heroProfileSelect.value = currentProfileUrl;
       missionBtn.disabled = !config.missionsEnabled;
-      missionBtn.title = config.missionsEnabled ? 'Send a delegated mission' : 'Missions are disabled by default. Set AGENT_CONSOLE_MISSIONS_ENABLED=true server-side to enable them.';
-      if (!config.missionsEnabled) missionBtn.textContent = 'MISSIONS DISABLED';
+      missionBtn.title = config.missionsEnabled ? 'Send a delegated mission to background Claude Code' : 'Missions are disabled for this agent. Enable Missions in Agent Settings.';
+      setMissionButtonLabel(config.missionsEnabled);
+      if (missionMetaBadge) {
+        missionMetaBadge.textContent = config.missionsEnabled ? 'missions enabled' : 'missions disabled';
+        missionMetaBadge.className = `badge ${config.missionsEnabled ? 'ok' : 'warn'}`;
+      }
       updateAgentSidebarFoot();
     }
 
     function populateProfileSelect(profiles = []) {
-      profileSelect.innerHTML = '';
-      for (const profile of profiles) {
-        const option = document.createElement('option');
-        option.value = profile.url;
-        option.textContent = `${profile.name} (${profile.slug})`;
-        profileSelect.appendChild(option);
+      const selects = [profileSelect, heroProfileSelect].filter(Boolean);
+      for (const select of selects) {
+        select.innerHTML = '';
+        for (const profile of profiles) {
+          const option = document.createElement('option');
+          option.value = profile.url;
+          option.textContent = `${profile.name} (${profile.slug})`;
+          select.appendChild(option);
+        }
       }
     }
 
@@ -3091,6 +3702,23 @@ HTML = r"""<!doctype html>
     }
     settingsAgentColourPicker.addEventListener('input', () => syncSettingsColorInputs('picker'));
     settingsAgentColourText.addEventListener('input', () => syncSettingsColorInputs('text'));
+    settingsElevenKeyToggle.addEventListener('click', toggleElevenLabsApiKeyVisibility);
+    settingsElevenKeyCopy.addEventListener('click', copyElevenLabsApiKeyInput);
+    settingsMissionsToggle?.addEventListener('change', async () => {
+      try {
+        const profileUrl = profileUrlInput.value.trim() || currentProfileUrl || SERVER_DEFAULT_PROFILE_URL;
+        settingsMissionsToggle.disabled = true;
+        settingsStatus.textContent = `Saving missions ${settingsMissionsToggle.checked ? 'enabled' : 'disabled'} for this agent...`;
+        await saveMissionsSettings(profileUrl);
+        const config = await loadAgentConfig(profileUrl, true);
+        settingsStatus.textContent = `Missions ${config.missionsEnabled ? 'enabled' : 'disabled'} for ${config.agent?.name || 'this agent'}.`;
+      } catch (err) {
+        settingsStatus.textContent = `Missions update failed: ${err.message}`;
+        renderMissionsSettings(currentAgentConfig);
+      } finally {
+        settingsMissionsToggle.disabled = false;
+      }
+    });
 
     agentCardSettings?.addEventListener('click', openSettings);
     settingsClose.addEventListener('click', closeSettings);
@@ -3111,19 +3739,46 @@ HTML = r"""<!doctype html>
         settingsStatus.textContent = `Profile load failed: ${err.message}`;
       }
     });
+    heroProfileSelect?.addEventListener('change', async () => {
+      const nextProfileUrl = heroProfileSelect.value;
+      if (!nextProfileUrl || nextProfileUrl === currentProfileUrl) return;
+      heroProfileSelect.disabled = true;
+      try {
+        settingsStatus.textContent = 'Switching Hermes profile...';
+        await loadAgentConfig(nextProfileUrl, true);
+        addMessage('AGENT CONSOLE', `Switched to ${currentAgentConfig.agent.name} from ${currentAgentConfig.envPath}.`, 'mission');
+      } catch (err) {
+        setAgentPresenceStatus(false);
+        settingsStatus.textContent = `Profile switch failed: ${err.message}`;
+      } finally {
+        heroProfileSelect.disabled = false;
+        if (heroProfileSelect.options.length) heroProfileSelect.value = currentProfileUrl;
+      }
+    });
     settingsReload.addEventListener('click', async () => {
-      try { await loadAgentConfig(profileUrlInput.value.trim() || SERVER_DEFAULT_PROFILE_URL, false); }
-      catch (err) { setAgentPresenceStatus(false); settingsStatus.textContent = `Profile load failed: ${err.message}`; }
+      try {
+        const profileUrl = profileUrlInput.value.trim() || SERVER_DEFAULT_PROFILE_URL;
+        syncSettingsColorInputs('text');
+        settingsStatus.textContent = 'Saving agent theme, missions, and ElevenLabs settings...';
+        await saveAgentThemeMetadata(profileUrl);
+        await saveMissionsSettings(profileUrl);
+        await saveElevenLabsSettings(profileUrl);
+        settingsStatus.textContent = 'Settings saved. The modal stays open — click "Use This Agent" to apply and close.';
+      } catch (err) {
+        settingsStatus.textContent = `Profile save failed: ${err.message}`;
+      }
     });
     settingsSave.addEventListener('click', async () => {
       try {
         const profileUrl = profileUrlInput.value.trim() || SERVER_DEFAULT_PROFILE_URL;
         syncSettingsColorInputs('text');
-        settingsStatus.textContent = 'Saving agent theme metadata...';
+        settingsStatus.textContent = 'Saving agent theme, missions, and ElevenLabs settings...';
         await saveAgentThemeMetadata(profileUrl);
+        await saveMissionsSettings(profileUrl);
+        await saveElevenLabsSettings(profileUrl);
         await loadAgentConfig(profileUrl, true);
         addMessage('AGENT CONSOLE', `Loaded ${currentAgentConfig.agent.name} from ${currentAgentConfig.envPath}.`, 'mission');
-        settingsStatus.textContent = 'Agent theme saved to .env.';
+        settingsStatus.textContent = 'Agent theme, missions, and ElevenLabs settings saved to .env.';
         closeSettings();
       } catch (err) {
         settingsStatus.textContent = `Profile save failed: ${err.message}`;
@@ -4057,7 +4712,7 @@ HTML = r"""<!doctype html>
       const active = personalityOptions.find((option) => Number(option.dataset.personalityValue) === next) || personalityOptions[0];
       personality = next;
       slider.value = String(next);
-      sliderValue.textContent = active.dataset.personalityLabel || String(next);
+      if (sliderValue) sliderValue.textContent = active.dataset.personalityLabel || String(next);
       personalityOptions.forEach((option) => {
         const selected = option === active;
         option.classList.toggle('active', selected);
@@ -4263,6 +4918,8 @@ HTML = r"""<!doctype html>
     drawInvader(cornerAvatarCtx, 'coo', '#78E2FF', cornerAvatarCanvas.width / 2 - 2, cornerAvatarCanvas.height / 2 - 1, Math.min(cornerAvatarCanvas.width, cornerAvatarCanvas.height) * 0.82, '#EAFBFF');
     updateTopbarTime();
     setInterval(updateTopbarTime, 30000);
+    setSessionPromptPlaceholder();
+    window.addEventListener('resize', setSessionPromptPlaceholder);
     loadAgentConfig(currentProfileUrl).catch((err) => {
       setAgentPresenceStatus(false);
       settingsStatus.textContent = `Profile load failed: ${err.message}`;
@@ -4490,6 +5147,14 @@ def elevenlabs_env_value(profile_url: str, key: str) -> tuple[str, str]:
     profile_candidates.append(f"{slug_prefix}_{key}")
     profile_candidates.append(key)
     seen: set[str] = set()
+    if key == "ELEVENLABS_API_KEY":
+        for candidate in [encrypted_key_name(name) for name in profile_candidates]:
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            value = env.get(candidate, "")
+            if value:
+                return decrypt_setting_secret(value), f"{env_path}:{candidate}"
     for candidate in profile_candidates:
         if candidate in seen:
             continue
@@ -4499,6 +5164,14 @@ def elevenlabs_env_value(profile_url: str, key: str) -> tuple[str, str]:
             return value, f"{env_path}:{candidate}"
 
     process_candidates = [f"AGENT_CONSOLE_{key}", *profile_candidates]
+    if key == "ELEVENLABS_API_KEY":
+        for candidate in [encrypted_key_name(name) for name in process_candidates]:
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            value = os.environ.get(candidate, "")
+            if value:
+                return decrypt_setting_secret(value), candidate
     seen.clear()
     for candidate in process_candidates:
         if candidate in seen:
@@ -4888,6 +5561,17 @@ class AgentConsoleHandler(BaseHTTPRequestHandler):
                 return
             json_response(self, mission)
             return
+        if self.path.startswith("/voice-config/reveal"):
+            parsed = urllib.parse.urlparse(self.path)
+            params = urllib.parse.parse_qs(parsed.query)
+            profile_url = params.get("profileUrl", [DEFAULT_PROFILE_URL])[0]
+            try:
+                api_key, _ = elevenlabs_env_value(profile_url, "ELEVENLABS_API_KEY")
+            except Exception as exc:
+                json_response(self, {"present": False, "apiKey": "", "error": str(exc)}, 500)
+                return
+            json_response(self, {"present": bool(api_key), "apiKey": api_key})
+            return
         if self.path.startswith("/voice-config"):
             parsed = urllib.parse.urlparse(self.path)
             params = urllib.parse.parse_qs(parsed.query)
@@ -4973,6 +5657,21 @@ class AgentConsoleHandler(BaseHTTPRequestHandler):
                 json_response(self, update_agent_env_metadata(profile_url, agent_name, agent_colour_hash))
                 return
 
+            if self.path == "/agent-elevenlabs-settings":
+                payload = read_json(self)
+                profile_url = str(payload.get("profileUrl", DEFAULT_PROFILE_URL)).strip()
+                api_key = str(payload.get("apiKey", "")).strip()
+                voice_id = str(payload.get("voiceId", "")).strip()
+                json_response(self, update_elevenlabs_settings(profile_url, api_key, voice_id))
+                return
+
+            if self.path == "/agent-missions-settings":
+                payload = read_json(self)
+                profile_url = str(payload.get("profileUrl", DEFAULT_PROFILE_URL)).strip()
+                enabled = bool(payload.get("enabled", False))
+                json_response(self, update_missions_settings(profile_url, enabled))
+                return
+
             if self.path == "/tts":
                 payload = read_json(self)
                 profile_url = str(payload.get("profileUrl", DEFAULT_PROFILE_URL)).strip()
@@ -5004,13 +5703,13 @@ class AgentConsoleHandler(BaseHTTPRequestHandler):
                 return
 
             if self.path == "/mission":
-                if not MISSIONS_ENABLED:
-                    json_response(self, {"error": "Missions are disabled by default. Set AGENT_CONSOLE_MISSIONS_ENABLED=true to enable delegated missions."}, 403)
-                    return
                 payload = read_json(self)
+                profile_url = str(payload.get("profileUrl", DEFAULT_PROFILE_URL)).strip()
+                if not agent_config(profile_url).get("missionsEnabled"):
+                    json_response(self, {"error": "Missions are disabled for this agent. Enable Missions in Agent Settings before sending delegated missions."}, 403)
+                    return
                 brief = str(payload.get("brief", "")).strip()
                 personality = int(payload.get("personality", 0))
-                profile_url = str(payload.get("profileUrl", DEFAULT_PROFILE_URL)).strip()
                 if not brief:
                     json_response(self, {"error": "Mission brief is required"}, 400)
                     return

@@ -22,6 +22,7 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#recommended-run-agent-console-behind-tailscale">Tailscale</a> ·
   <a href="#what-you-get">Features</a> ·
+  <a href="#mobile-first-operator-flow">Mobile flow</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#configuration">Configuration</a> ·
   <a href="#adapter-prompts">Adapter prompts</a> ·
@@ -82,7 +83,30 @@ Use it when you want:
 | Skills panel | Read-only skill inventory scoped to configured safe namespaces |
 | Voice controls | Browser speech fallback, optional ElevenLabs TTS and optional transcription endpoints |
 | PWA support | Web manifest and generated icon routes for home-screen install |
+| Mobile operator view | Phone-friendly tabs, contained panel scrolling and slide-in detail panes for sessions and workspace files |
 | Setup docs | Local commands, configuration notes and security boundaries |
+
+## Mobile-first operator flow
+
+Agent Console is built for the moment when you need to check an agent from your phone, not just from a wide desktop monitor.
+
+```text
+┌──────────────────────┐      tap session       ┌──────────────────────┐
+│ Sessions             │  ───────────────────▶  │ Session transcript   │
+│ ├─ Morning brief     │                        │ messages + composer  │
+│ ├─ Client follow-up  │  ◀───────────────────  │ Back to sessions     │
+│ └─ Debug run         │        back            └──────────────────────┘
+└──────────────────────┘
+
+┌──────────────────────┐        tap file        ┌──────────────────────┐
+│ Workspace Files      │  ───────────────────▶  │ File preview         │
+│ ├─ AGENTS.md         │                        │ markdown / HTML / img│
+│ ├─ README.md         │  ◀───────────────────  │ Back to files        │
+│ └─ docs/             │        back            └──────────────────────┘
+└──────────────────────┘
+```
+
+On mobile, the list is the primary screen. Detail views slide in from the right and take over the viewport. Long lists scroll inside their own container, so the page chrome stays stable.
 
 ## What this is not
 
