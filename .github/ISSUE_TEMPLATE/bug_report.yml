@@ -1,0 +1,117 @@
+name: Bug report
+description: Report something broken in Agent Console
+title: "Bug: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please keep reports public-safe. Do not paste API keys, private chats, `.env` values, database dumps, logs with secrets, customer data or screenshots that expose private workspaces.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug in plain language.
+      placeholder: The session slide-in opens, but the transcript panel does not scroll on mobile.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Give the exact steps someone else can follow.
+      placeholder: |
+        1. Open Agent Console on mobile
+        2. Tap Sessions
+        3. Open a session
+        4. Scroll the transcript
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What should have happened?
+      placeholder: The transcript should scroll inside the slide-in panel.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead?
+      placeholder: The full page scrolls and the header controls move out of reach.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of Agent Console is affected?
+      options:
+        - Agent / profile selector
+        - Mission Control / chat
+        - Sessions
+        - Workspace Files
+        - Cron Jobs
+        - Skills
+        - Voice / mic / audio
+        - PWA / mobile layout
+        - Install / setup
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: If known, paste the release version, tag or commit SHA.
+      placeholder: v0.1.2
+
+  - type: dropdown
+    id: device
+    attributes:
+      label: Device type
+      options:
+        - Desktop
+        - Mobile
+        - Tablet
+        - Server / CLI only
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and OS
+      placeholder: iPhone Safari 18, Chrome on Android, Firefox on macOS, etc.
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or screen recording
+      description: Optional. Only attach public-safe images. Redact private sessions, file paths, customer names and secrets.
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or console errors
+      description: Optional. Redact secrets before posting.
+      render: shell
+
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Public-safety checklist
+      options:
+        - label: I removed secrets, private `.env` values, customer data and private workspace content from this report.
+          required: true

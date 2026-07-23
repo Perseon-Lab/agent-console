@@ -1,0 +1,85 @@
+name: Feature request
+description: Suggest an improvement for Agent Console
+title: "Feature: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this for product improvements, UI ideas, setup improvements and agent-runtime adapter requests. Keep the scope focused: Agent Console is a lightweight single-agent console, not the full Perseon Console stack.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and what gets in the way today?
+      placeholder: I want to review sessions on mobile without losing my place in the session list.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What should Agent Console do?
+      placeholder: Add a mobile slide-in transcript panel with a back button to return to the session list.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Which part of Agent Console would this improve?
+      options:
+        - Agent / profile selector
+        - Mission Control / chat
+        - Sessions
+        - Workspace Files
+        - Cron Jobs
+        - Skills
+        - Voice / mic / audio
+        - PWA / mobile layout
+        - Install / setup
+        - Documentation
+        - Runtime adapter
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: audience
+    attributes:
+      label: Who is this for?
+      options:
+        - Solo operator
+        - Developer adapting Agent Console
+        - AI agent installing this for a user
+        - Team / agency
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Optional. What else could solve this?
+
+  - type: textarea
+    id: success
+    attributes:
+      label: What would make this feel done?
+      description: Describe the visible outcome or acceptance criteria.
+      placeholder: On a phone, tapping a session opens a full-screen transcript and the back button returns to the list.
+
+  - type: checkboxes
+    id: boundaries
+    attributes:
+      label: Scope check
+      options:
+        - label: This request fits the lightweight single-agent Agent Console, not the full private Perseon Console stack.
+          required: true
+        - label: This request does not require exposing secrets, private workspaces or customer data.
+          required: true

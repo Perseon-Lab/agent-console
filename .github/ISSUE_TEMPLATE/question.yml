@@ -1,0 +1,50 @@
+name: Question or setup help
+description: Ask a public-safe question about setup, usage or adaptation
+title: "Question: "
+labels:
+  - question
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ask public-safe setup and usage questions here. Do not paste secrets, tokens, private logs, `.env` files, customer data or private workspace screenshots.
+
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: What do you need help with?
+      placeholder: How should I configure Agent Console behind Tailscale on my own server?
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Install / setup
+        - Tailscale / private access
+        - Configuration
+        - Hermes profile integration
+        - Adapting to another runtime
+        - PWA / mobile
+        - Screenshots / README
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Share public-safe details that help answer the question.
+      placeholder: I am running Python 3.11 on Ubuntu 24.04 behind a private tailnet.
+
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Public-safety checklist
+      options:
+        - label: I removed secrets, private `.env` values, customer data and private workspace content from this question.
+          required: true
