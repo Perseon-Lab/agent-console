@@ -4,19 +4,20 @@ This folder contains public-safe Agent Console screenshots used by the GitHub RE
 
 ## Files
 
-- `agent-console-hero.png` - primary README hero, captured from the Nereus cyan demo profile.
-- `agent-console-ceo.png` - Perseon CEO green profile variant.
-- `agent-console-nereus.png` - Nereus COO cyan profile variant.
-- `agent-console-aria.png` - Aria assistant gold profile variant.
-- `agent-console-forge.png` - Forge developer blue profile variant.
-- `agent-console-astra.png` - Astra researcher purple profile variant.
-- `agent-console-quill.png` - Quill content orange profile variant.
-- `agent-console-sentinel.png` - Sentinel reviewer red profile variant.
-- `perseon-console-full-stack.png` - public-safe Perseon Console dashboard screenshot for the upgrade path CTA.
+- `agent-console-coo.webp` - primary README hero, captured from the COO cyan demo role.
+- `agent-console-ceo.webp` - CEO green role variant.
+- `agent-console-coo.webp` - COO cyan role variant.
+- `agent-console-assistant.webp` - assistant gold role variant.
+- `agent-console-developer.webp` - developer blue role variant.
+- `agent-console-researcher.webp` - researcher purple role variant.
+- `agent-console-copywriter.webp` - copywriter orange role variant.
+- `agent-console-reviewer.webp` - reviewer red role variant.
+- `perseon-console-with-agent-console.webp` - public-safe Perseon Console dashboard screenshot for the upgrade path CTA.
+- `perseon-console-dashboard-sidebar.webp` - alternate public-safe Perseon Console dashboard screenshot.
 
 ## Capture source
 
-These images were captured from local demo Hermes profile fixtures under `/tmp/agent-console-all-agent-profiles`. The screenshots show the real Agent Console UI with the normal profile color mechanism. The Perseon Console image was captured from a local read-only Console run and checked for public safety. The images do not use mocked redesigns.
+These images were captured from local demo Hermes profile fixtures. The screenshots show the real Agent Console UI with the normal profile color mechanism. The Perseon Console images were captured from a local read-only Console run and checked for public safety. The images do not use mocked redesigns.
 
 ## Screenshot safety rules
 
@@ -35,4 +36,4 @@ Recommended capture flow:
 1. Run Agent Console against demo or example profiles.
 2. Switch profile in Agent Settings or set `agentConsole.profileUrl` in browser local storage.
 3. Capture the viewport or crop the result before the workspace path/footer area if needed.
-4. Validate with `file screenshots/*.png` and confirm all README image links exist.
+4. Validate with `file screenshots/*` and confirm all README image links exist.

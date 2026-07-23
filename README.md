@@ -33,26 +33,26 @@
 </p>
 
 <p align="center">
-  <img alt="Agent Console hero screenshot showing the Nereus cyan agent theme" src="screenshots/agent-console-nereus.png" width="100%">
+  <img alt="Agent Console hero screenshot showing the COO cyan role theme" src="screenshots/agent-console-coo.webp" width="100%">
 </p>
 
-Agent Console keeps the same mission-control layout while the selected profile controls the agent name, role, avatar seed and accent color. The gallery below shows clean demo profiles with empty sessions, empty cron jobs and no private workspace content.
+Agent Console keeps the same mission-control layout while the selected profile controls the role, avatar seed and accent color. The gallery below shows clean demo profiles with empty sessions, empty cron jobs and no private workspace content.
 
 Agent Console is a free, single-agent console from [Perseon AI](https://perseon.ai/) for builders who are tired of operating useful AI agents from scattered terminals, chat threads, logs and scripts.
 
 <a id="screenshots"></a>
 
-| Perseon green | Nereus cyan | Assistant gold |
+| CEO green | COO cyan | Assistant gold |
 |---|---|---|
-| <img alt="Agent Console Perseon CEO green color variant" src="screenshots/agent-console-ceo.png"> | <img alt="Agent Console Nereus COO cyan color variant" src="screenshots/agent-console-nereus.png"> | <img alt="Agent Console assistant gold color variant" src="screenshots/agent-console-assistant.png"> |
+| <img alt="Agent Console CEO green role variant" src="screenshots/agent-console-ceo.webp"> | <img alt="Agent Console COO cyan role variant" src="screenshots/agent-console-coo.webp"> | <img alt="Agent Console assistant gold role variant" src="screenshots/agent-console-assistant.webp"> |
 
-| Forge blue | Astra purple | Quill orange |
+| Developer blue | Researcher purple | Copywriter orange |
 |---|---|---|
-| <img alt="Agent Console Forge developer blue color variant" src="screenshots/agent-console-forge.png"> | <img alt="Agent Console Astra researcher purple color variant" src="screenshots/agent-console-astra.png"> | <img alt="Agent Console Quill content orange color variant" src="screenshots/agent-console-quill.png"> |
+| <img alt="Agent Console developer blue role variant" src="screenshots/agent-console-developer.webp"> | <img alt="Agent Console researcher purple role variant" src="screenshots/agent-console-researcher.webp"> | <img alt="Agent Console copywriter orange role variant" src="screenshots/agent-console-copywriter.webp"> |
 
-| Sentinel red |
+| Reviewer red |
 |---|
-| <img alt="Agent Console Sentinel reviewer red color variant" src="screenshots/agent-console-sentinel.png"> |
+| <img alt="Agent Console reviewer red role variant" src="screenshots/agent-console-reviewer.webp"> |
 
 ## Why this exists
 
@@ -334,7 +334,7 @@ Agent Console is the free single-agent tier. It should feel useful on its own, n
 When your work grows beyond one agent, Perseon Console is the next step: a full command center for teams, consultants and agencies that need multi-agent visibility, plugin-ready workflows, operational dashboards and a cleaner path from prototype to client-ready system.
 
 <p align="center">
-  <img alt="Perseon Console full-stack dashboard screenshot" src="screenshots/perseon-console-full-stack.png" width="100%">
+  <img alt="Perseon Console full-stack dashboard with Agent Console screenshot" src="screenshots/perseon-console-with-agent-console.webp" width="100%">
 </p>
 
 Upgrade when you need a full mission control stack:
