@@ -1542,6 +1542,14 @@ HTML = r"""<!doctype html>
   <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20260716d" />
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=20260716d" />
   <title>Agent Console</title>
+  <script>
+    // Mark embedded (iframe) context as early as possible so the CSS can
+    // suppress mobile safe-area padding that would otherwise show as a gap
+    // above the agent-topbar inside the parent page (e.g. Perseon Console plugin).
+    if (window.self !== window.top) {
+      document.documentElement.classList.add("embedded");
+    }
+  </script>
   <style>
     :root{
       --bg-base:#000000;
@@ -1707,6 +1715,16 @@ HTML = r"""<!doctype html>
     @media (max-width:1080px){.dashboard-grid,.ops-grid{grid-template-columns:1fr}.hero{grid-template-columns:1fr}.feed{height:auto;max-height:none}.input-row{grid-template-columns:1fr}.control-row{grid-template-columns:1fr}}
     @media (max-width:840px){.app-shell{padding-top:calc(env(safe-area-inset-top,0px) + 5px)}.app-shell::before{content:"";position:fixed;left:0;right:0;top:0;height:calc(env(safe-area-inset-top,0px) + 5px);background:var(--bg-base);border-bottom:1px solid var(--border-subtle);z-index:120;pointer-events:none}.agent-topbar{top:calc(env(safe-area-inset-top,0px) + 5px);height:44px}.agent-topbar-brand{padding:0 10px;border-right:0}.agent-topbar-brand span:not(.agent-topbar-brand-dot){display:none}.agent-topbar-meta{display:flex;padding:0 8px;font-size:10px}.agent-topbar-link{padding:0 13px;font-size:12px}.anchor-target{scroll-margin-top:68px}.settings-head .iconbtn{min-width:44px;min-height:44px}.content{padding:18px max(14px,env(safe-area-inset-right,0px)) max(30px,env(safe-area-inset-bottom,0px)) max(14px,env(safe-area-inset-left,0px))}.settings-modal{padding:max(22px,env(safe-area-inset-top,0px)) max(14px,env(safe-area-inset-right,0px)) max(22px,env(safe-area-inset-bottom,0px)) max(14px,env(safe-area-inset-left,0px));align-items:flex-start}.settings-panel{max-height:calc(100dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px) - 44px);overflow:auto}.settings-grid,.settings-env{grid-template-columns:1fr}.settings-actions{position:sticky;bottom:0;flex-wrap:wrap}.settings-actions button{min-height:44px}.hero h1{font-size:52px}.hero-panel .mini-metrics{display:none}}
     @media (max-width:560px){.hero-profile-select-wrap select{font-size:11px}}
+
+    /* Embedded iframe context (e.g. Perseon Console plugin):
+       suppress the mobile safe-area padding and ::before bar so no gap
+       appears above the agent-topbar. The iframe inherits the parent
+       viewport's env(safe-area-inset-top) (e.g. iPhone notch) even though
+       the iframe itself has no notch, so without this override the
+       safe-area treatment renders as dead space inside the parent page. */
+    html.embedded .app-shell{padding-top:0}
+    html.embedded .app-shell::before{display:none}
+    html.embedded .agent-topbar{top:0}
   </style>
 </head>
 <body>
