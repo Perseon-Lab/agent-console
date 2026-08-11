@@ -13,6 +13,7 @@ This folder contains public-safe Agent Console screenshots used by the GitHub RE
 - `agent-console-copywriter.webp` - copywriter orange role variant.
 - `agent-console-reviewer.webp` - reviewer red role variant.
 - `perseon-console-dashboard-sidebar.webp` - public-safe Perseon Console dashboard screenshot for the upgrade path CTA.
+- `perseon-console-with-agent-console-*.webp` - embedded upgrade-path shots (one per role). Public-safe: they show role names only, no persona names.
 
 ## Capture source
 
@@ -29,6 +30,12 @@ Before committing or replacing an image, verify it does not show:
 - production logs or profile memory
 - paid product plugin surfaces
 - private Perseon agent identities, persona canon or internal operating notes
+
+Role names are OK in public screenshots: CEO, COO, Assistant, Researcher,
+Copywriter, Developer, Reviewer, Claude, Codex, Gemini. Persona names are
+NOT: Perseon (as an agent), Nereus, Astra, Forge, Quill, Sentinel, Aria.
+(Balanco's rule, 2026-08-11.) Vision-check new screenshots against this
+before mirroring to the public repo.
 
 Recommended capture flow:
 
